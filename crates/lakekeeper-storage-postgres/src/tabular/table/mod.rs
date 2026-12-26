@@ -1125,7 +1125,9 @@ pub mod tests {
         initialize_namespace(state.clone(), warehouse_id, &namespace, None).await;
         let namespace_id = get_namespace_id(state.clone(), warehouse_id, &namespace).await;
 
-        let (request, metadata_location) = create_request(None, None);
+        let (mut request, metadata_location) = create_request(None, None);
+        let properties = HashMap::from([("owner".to_string(), "team-a".to_string())]);
+        request.properties = Some(properties.clone());
         let table_ident = TableIdent {
             namespace: namespace.clone(),
             name: request.name.clone(),
@@ -1159,6 +1161,8 @@ pub mod tests {
         assert_eq!(staged, None);
         assert_eq!(tabular_info.tabular_id, table_id);
         assert_eq!(tabular_info.metadata_location, metadata_location);
+        assert_eq!(&properties, table_metadata.properties());
+        assert_eq!(tabular_info.properties, properties);
 
         let mut transaction = pool.begin().await.unwrap();
         // Second create should fail
@@ -2375,6 +2379,7 @@ pub mod tests {
             .namespace_id();
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2389,6 +2394,7 @@ pub mod tests {
 
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(table1.namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2409,6 +2415,7 @@ pub mod tests {
         let table2 = initialize_table(warehouse_id, state.clone(), true, None, None, None).await;
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(table2.namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2420,6 +2427,7 @@ pub mod tests {
         assert_eq!(tables.len(), 0);
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(table2.namespace_id),
             TabularListFlags {
                 include_staged: true,
@@ -2452,6 +2460,7 @@ pub mod tests {
             .namespace_id();
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2492,6 +2501,7 @@ pub mod tests {
 
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags {
                 include_staged: true,
@@ -2518,6 +2528,7 @@ pub mod tests {
 
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags {
                 include_staged: true,
@@ -2544,6 +2555,7 @@ pub mod tests {
 
         let tables = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags {
                 include_staged: true,
@@ -2764,6 +2776,7 @@ pub mod tests {
             table.table_id.into(),
             false,
             None,
+            None,
             &mut transaction,
         )
         .await
@@ -2853,6 +2866,7 @@ pub mod tests {
         // The stored name should be the new case
         let listed = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(table.namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -2921,6 +2935,7 @@ pub mod tests {
         // Listing by namespace_id should return original case
         let listed = list_tabulars(
             warehouse_id,
+            WarehouseStatus::active(),
             Some(namespace_id),
             TabularListFlags::active(),
             &state.read_pool(),
@@ -3443,6 +3458,7 @@ pub mod tests {
             table.warehouse_id,
             table.table_id.into(),
             false,
+            None,
             None,
             &mut transaction,
         )

@@ -4,6 +4,7 @@ use std::{fmt::Debug, marker::PhantomData, ops::Deref, time::Duration};
 
 use chrono::Utc;
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
+use lakekeeper_maintenance_rules::targets::TableHealthTargetOverrides;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use strum::EnumIter;
 use uuid::Uuid;
@@ -23,6 +24,7 @@ use crate::{
 mod heartbeat;
 mod queue_demand;
 mod queue_metrics;
+mod running_labels;
 pub(crate) mod task_drain;
 #[cfg(feature = "test-utils")]
 pub use task_drain::TestTaskRunner;
@@ -31,13 +33,20 @@ mod task_queues_runner;
 mod task_registry;
 pub use queue_demand::{TaskDemandClass, TaskQueueDemand, TaskQueueDemandRequest};
 pub use queue_metrics::record_timed_out_attempt;
+#[cfg(feature = "router")]
+pub(crate) use running_labels::RunningLabelSampler;
+#[cfg(all(feature = "test-utils", feature = "router"))]
+pub use running_labels::refresh_running_task_labels;
+pub use running_labels::{
+    RunningTableTask, RunningTableTasksQueue, RunningTableTasksRequest, RunningTaskLabels,
+};
 pub use task_queues_runner::{TaskQueueWorkerFn, TaskQueuesRunner};
 pub use task_registry::{
     ConfigCheckFn, QueueApiConfig, QueueRegistration, QueueScope, RegisteredTaskQueues,
     ScheduleEligibilityFn, TaskQueueRegistry, UserConfiguration, UserScheduling, ValidatorFn,
 };
 #[cfg(feature = "router")]
-pub(crate) use task_registry::{DemandLookupError, DemandTarget};
+pub(crate) use task_registry::{DemandLookupError, DemandTarget, RunningLabelTarget};
 pub mod table_health_enumeration_queue;
 pub mod table_health_queue;
 pub mod tabular_expiration_queue;
@@ -499,6 +508,20 @@ pub trait TaskConfig:
         OnWarehouseDelete::Block
     }
 
+    /// The name `n` of the label `lakekeeper.<n>.running`, which `loadTable` shows with the value
+    /// `true` on a table while a task of this queue runs on it or is asked to stop. Default: none.
+    /// Queues that return the same `n` share the label: it shows while a task of any of them runs.
+    ///
+    /// Each process that serves the API reads the running tasks of the queues registered in it, so
+    /// register the queue (zero workers is fine) in every such process. It reads them every two
+    /// seconds, so the label appears and goes a few seconds after the task starts and ends. A
+    /// process that starts in read-only maintenance does not read them. Only tasks on tables
+    /// count.
+    #[must_use]
+    fn running_label() -> Option<&'static str> {
+        None
+    }
+
     /// Decide whether a manual schedule call is acceptable right now.
     ///
     /// Called by the `task-queue/{name}/schedule` endpoint after authz, with
@@ -549,6 +572,17 @@ pub trait TaskConfig:
     fn effective(self) -> Self {
         self
     }
+
+    /// What this config sets as the desired state of the warehouse's tables. Table health judges
+    /// tables that set no value of their own by it, so declare each value that the queue's
+    /// workers aim for, also while the config switches the queue off. One queue declares each
+    /// target: no two queues may set the same one. Only read for queues of scope
+    /// [`QueueScope::Warehouse`]. Table health reads them in each process that registers the queue
+    /// or calls [`TaskQueueRegistry::register_table_health_targets`] for it. Default: no targets.
+    #[must_use]
+    fn table_health_targets(&self) -> TableHealthTargetOverrides {
+        TableHealthTargetOverrides::default()
+    }
 }
 
 #[cfg(not(feature = "open-api"))]
@@ -582,6 +616,12 @@ pub trait TaskConfig: Serialize + DeserializeOwned + Clone + Send + Sync {
     }
 
     /// See the `open-api`-enabled trait for full documentation.
+    #[must_use]
+    fn running_label() -> Option<&'static str> {
+        None
+    }
+
+    /// See the `open-api`-enabled trait for full documentation.
     #[allow(unused_variables)]
     fn check_schedule_eligibility(
         config: &Self,
@@ -600,6 +640,12 @@ pub trait TaskConfig: Serialize + DeserializeOwned + Clone + Send + Sync {
     #[must_use]
     fn effective(self) -> Self {
         self
+    }
+
+    /// See the `open-api`-enabled trait for full documentation.
+    #[must_use]
+    fn table_health_targets(&self) -> TableHealthTargetOverrides {
+        TableHealthTargetOverrides::default()
     }
 }
 

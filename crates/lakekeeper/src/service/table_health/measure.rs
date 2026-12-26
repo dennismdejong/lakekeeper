@@ -6,15 +6,13 @@ use iceberg::spec::{
 };
 use lakekeeper_io::{ErrorKind, LakekeeperStorage, Location};
 use lakekeeper_maintenance_rules::{
-    DEFAULT_TARGET_FILE_SIZE_BYTES,
     compaction::{Grouping, grouping},
-    rewrite_manifests::{
-        DEFAULT_TARGET_MANIFEST_SIZE_BYTES, is_rewritable, is_small, table_target_size_bytes,
-    },
+    rewrite_manifests::{is_rewritable, is_small, table_target_size_bytes},
     table_properties::table_target_file_size,
+    targets::TableHealthTargets,
 };
 use lakekeeper_manifest::{
-    error::{CancelledError, InternalError, ReadError, RetryableErrorKind},
+    error::{CancelledError, InternalError, ParseErrorKind, ReadError, RetryableErrorKind},
     manifest_decode::{
         ManifestEntryStats, ManifestListEntryFull, visit_manifest_list_full, visit_manifest_stats,
     },
@@ -52,7 +50,8 @@ pub enum MeasureError {
 /// Reads the size of `metadata_location`, the current snapshot's manifest list and its manifests
 /// through `reader`. Never lists storage. An encrypted table, an alive file without a size, a
 /// file that can't be parsed and a file that doesn't exist end as
-/// [`MeasureOutcome::NotMeasurable`]. Snapshot retention is checked at `now_ms`.
+/// [`MeasureOutcome::NotMeasurable`]. The findings judge the table by its properties, then by
+/// `targets`. Snapshot retention is checked at `now_ms`.
 ///
 /// # Errors
 /// [`MeasureError::Cancelled`] once `tracker` is cancelled; [`MeasureError::Read`] for storage
@@ -62,6 +61,7 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
     metadata_location: &Location,
     reader: &ManifestReader<P>,
     tracker: &ProgressTracker,
+    targets: &TableHealthTargets,
     now_ms: i64,
 ) -> Result<MeasureOutcome, MeasureError> {
     if is_encrypted(metadata) {
@@ -73,21 +73,27 @@ pub async fn measure<P: LakekeeperIoProvider + Clone + 'static>(
     if let Some(outcome) = outside_table_location(metadata, manifest_list) {
         return Ok(outcome);
     }
-    match scan(metadata, metadata_location, reader, tracker).await {
+    match scan(metadata, metadata_location, reader, tracker, targets).await {
         Ok(MeasureOutcome::Measured(mut measurement)) => {
             measurement
                 .findings
                 .extend(table_properties_not_understood(metadata.properties()));
             measurement
                 .findings
-                .extend(snapshots_past_retention(metadata, now_ms));
+                .extend(snapshots_past_retention(metadata, targets, now_ms));
             Ok(MeasureOutcome::Measured(measurement))
         }
         Ok(outcome) => Ok(outcome),
         Err(ManifestReaderError::Cancelled(_)) => Err(MeasureError::Cancelled),
-        Err(ManifestReaderError::ReadFailed(ReadError::ParseError(e))) => Ok(
-            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataUnreadable { path: e.path }),
-        ),
+        Err(ManifestReaderError::ReadFailed(ReadError::ParseError(e))) => {
+            // The outcome holds only the path: the error can quote the file's content.
+            tracing::warn!("Table health can't read a metadata file: {e}");
+            let path = e.path;
+            Ok(MeasureOutcome::NotMeasurable(match e.kind {
+                ParseErrorKind::Invalid => NotMeasurableReason::MetadataUnreadable { path },
+                ParseErrorKind::TooLarge => NotMeasurableReason::MetadataTooLarge { path },
+            }))
+        }
         // The reader names the file it read as the error's location.
         Err(ManifestReaderError::ReadFailed(ReadError::IOError(e)))
             if e.kind() == ErrorKind::NotFound =>
@@ -120,6 +126,7 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
     metadata_location: &Location,
     reader: &ManifestReader<P>,
     tracker: &ProgressTracker,
+    targets: &TableHealthTargets,
 ) -> Result<MeasureOutcome, ManifestReaderError> {
     let Some(metadata_file_bytes) =
         file_size(reader.table_operations(), metadata_location, tracker).await?
@@ -152,9 +159,9 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
     }
     let groupings = std::sync::Arc::new(groupings);
     let manifests_read = u64::try_from(manifests.len()).unwrap_or(u64::MAX);
-    let target_manifest_bytes = table_target_size_bytes(metadata.properties())
-        .unwrap_or(DEFAULT_TARGET_MANIFEST_SIZE_BYTES);
-    let file_sizes = FileSizes::of(target_file_bytes(metadata));
+    let target_manifest_bytes =
+        table_target_size_bytes(metadata.properties()).unwrap_or(targets.manifest_size_bytes);
+    let file_sizes = FileSizes::of(target_file_bytes(metadata, targets));
 
     let mut totals = ManifestTotals::default();
     let mut manifest_bytes = 0_u64;
@@ -218,6 +225,7 @@ async fn scan<P: LakekeeperIoProvider + Clone + 'static>(
             length_mismatches,
             small_manifests,
             target_manifest_bytes,
+            file_sizes,
         ),
         snapshot_id: Some(snapshot_id),
         manifests_read,
@@ -276,6 +284,7 @@ fn scan_findings(
     length_mismatches: Vec<LengthMismatch>,
     small_manifests: Vec<(String, u64)>,
     target_manifest_bytes: u64,
+    file_sizes: FileSizes,
 ) -> Vec<Finding> {
     manifest_length_mismatch(length_mismatches)
         .into_iter()
@@ -287,20 +296,17 @@ fn scan_findings(
         .chain(equality_deletes(metadata, &totals.equality_deletes))
         .chain(files_to_repartition(
             &totals.files_to_repartition,
-            FileSizes::of(target_file_bytes(metadata)),
+            file_sizes,
         ))
-        .chain(files_to_compact(
-            &totals.files_to_compact,
-            FileSizes::of(target_file_bytes(metadata)),
-        ))
+        .chain(files_to_compact(&totals.files_to_compact, file_sizes))
         .collect()
 }
 
 /// The table's target data file size: `write.target-file-size-bytes` within the accepted bounds,
-/// otherwise the default.
-fn target_file_bytes(metadata: &TableMetadata) -> u64 {
+/// otherwise that of `targets`.
+fn target_file_bytes(metadata: &TableMetadata, targets: &TableHealthTargets) -> u64 {
     table_target_file_size(metadata.properties(), &mut Vec::new())
-        .unwrap_or(DEFAULT_TARGET_FILE_SIZE_BYTES)
+        .unwrap_or(targets.file_size_bytes)
 }
 
 /// The data manifests with the [`Grouping`] of their files and their spec ids.
@@ -782,6 +788,15 @@ mod tests {
         storage: MemoryStorage,
         tracker: &ProgressTracker,
     ) -> Result<MeasureOutcome, MeasureError> {
+        measured_at(metadata, storage, tracker, &TableHealthTargets::default()).await
+    }
+
+    async fn measured_at(
+        metadata: &TableMetadata,
+        storage: MemoryStorage,
+        tracker: &ProgressTracker,
+        targets: &TableHealthTargets,
+    ) -> Result<MeasureOutcome, MeasureError> {
         measure(
             metadata,
             &METADATA_PATH.parse().unwrap(),
@@ -790,6 +805,7 @@ mod tests {
                 lakekeeper_manifest::parse_gate::ParseSlots::new(false),
             ),
             tracker,
+            targets,
             chrono::Utc::now().timestamp_millis(),
         )
         .await
@@ -959,6 +975,41 @@ mod tests {
         );
     }
 
+    /// A manifest with a block past the reader's size limit is told apart from an invalid one.
+    #[tokio::test]
+    async fn a_manifest_past_a_size_limit_is_too_large() {
+        let file_io = FileIO::new_with_memory();
+        let storage = storage().await;
+        manifest_list(&file_io, vec![data_manifest(&file_io).await]).await;
+        copy(&file_io, &storage, LIST_PATH).await;
+        // An Avro header with a writer schema of 1 MiB and one byte, more than the reader accepts.
+        let mut manifest = b"Obj\x01\x02\x16avro.schema".to_vec();
+        // 1048577 as a zigzag varint.
+        manifest.extend([0x82, 0x80, 0x80, 0x01]);
+        manifest.extend(vec![b' '; 1024 * 1024 + 1]);
+        manifest.push(0);
+        manifest.extend([0; 16]);
+        storage
+            .write(DATA_MANIFEST_PATH, manifest.into())
+            .await
+            .unwrap();
+
+        let outcome = measured(
+            &metadata(HashMap::new(), true),
+            storage,
+            &ProgressTracker::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            outcome,
+            MeasureOutcome::NotMeasurable(NotMeasurableReason::MetadataTooLarge {
+                path: DATA_MANIFEST_PATH.to_string(),
+            })
+        );
+    }
+
     /// metadata.json, the manifest list or a manifest that doesn't exist makes the table not
     /// measurable, with the missing file's path.
     #[tokio::test]
@@ -1039,11 +1090,9 @@ mod tests {
         );
     }
 
-    /// Five data manifests of the current spec with one data file of 1000 bytes each are small at
-    /// the default target, and none is small at a 1000-byte table target. Their five data files
-    /// are small either way.
-    #[tokio::test]
-    async fn small_data_manifests_are_a_fragmentation_finding() {
+    /// Storage with five data manifests of the current spec with one data file of 1000 bytes each,
+    /// and the path and bytes of each manifest.
+    async fn five_small_manifests() -> (MemoryStorage, Vec<serde_json::Value>) {
         let file_io = FileIO::new_with_memory();
         let storage = storage().await;
         let mut manifests = Vec::new();
@@ -1079,6 +1128,15 @@ mod tests {
                 .len();
             examples.push(serde_json::json!({"path": manifest.manifest_path, "bytes": bytes}));
         }
+        (storage, examples)
+    }
+
+    /// Five data manifests of the current spec with one data file of 1000 bytes each are small at
+    /// the default target, and none is small at a 1000-byte target of the table or the warehouse.
+    /// The table's target wins. Their five data files are small either way.
+    #[tokio::test]
+    async fn small_data_manifests_are_a_fragmentation_finding() {
+        let (storage, examples) = five_small_manifests().await;
         let bytes: u64 = examples.iter().map(|e| e["bytes"].as_u64().unwrap()).sum();
         let summary = Some(summary([5, 0, 50, 5000, 0, 0]));
         let target_property = HashMap::from([(
@@ -1094,12 +1152,29 @@ mod tests {
         .await
         .unwrap();
         let table_target = measured(
-            &metadata_with_summary(target_property, summary),
-            storage,
+            &metadata_with_summary(target_property.clone(), summary.clone()),
+            storage.clone(),
             &ProgressTracker::new(),
         )
         .await
         .unwrap();
+        let at_manifest_target = async |properties, manifest_size_bytes| {
+            let targets = TableHealthTargets {
+                manifest_size_bytes,
+                ..TableHealthTargets::default()
+            };
+            measured_at(
+                &metadata_with_summary(properties, summary.clone()),
+                storage.clone(),
+                &ProgressTracker::new(),
+                &targets,
+            )
+            .await
+            .unwrap()
+        };
+        let small_warehouse_target = at_manifest_target(HashMap::new(), 1000).await;
+        let large_warehouse_target = at_manifest_target(HashMap::new(), 16 * MIB).await;
+        let table_over_warehouse = at_manifest_target(target_property, 16 * MIB).await;
 
         let findings = |outcome| match outcome {
             MeasureOutcome::Measured(measurement) => measurement.findings,
@@ -1121,27 +1196,31 @@ mod tests {
                 "min-files": 5,
             }),
         };
+        let fragmentation = |target: u64| Finding {
+            kind: FindingKind::ManifestFragmentation,
+            severity: Severity::Info,
+            evidence: serde_json::json!({
+                "count": 5,
+                "bytes": bytes,
+                "manifests-after-rewrite": 1,
+                "examples": examples,
+            }),
+            thresholds: serde_json::json!({
+                "target-manifest-size-bytes": target,
+                "min-manifests": 5,
+            }),
+        };
         assert_eq!(
             findings(default_target),
-            vec![
-                Finding {
-                    kind: FindingKind::ManifestFragmentation,
-                    severity: Severity::Info,
-                    evidence: serde_json::json!({
-                        "count": 5,
-                        "bytes": bytes,
-                        "manifests-after-rewrite": 1,
-                        "examples": examples,
-                    }),
-                    thresholds: serde_json::json!({
-                        "target-manifest-size-bytes": 8 * 1024 * 1024,
-                        "min-manifests": 5,
-                    }),
-                },
-                small_files.clone()
-            ]
+            vec![fragmentation(8 * MIB), small_files.clone()]
         );
-        assert_eq!(findings(table_target), vec![small_files]);
+        assert_eq!(
+            findings(large_warehouse_target),
+            vec![fragmentation(16 * MIB), small_files.clone()]
+        );
+        assert_eq!(findings(table_target), vec![small_files.clone()]);
+        assert_eq!(findings(small_warehouse_target), vec![small_files.clone()]);
+        assert_eq!(findings(table_over_warehouse), vec![small_files]);
     }
 
     const MIB: u64 = 1024 * 1024;
@@ -1170,6 +1249,67 @@ mod tests {
                 .unwrap();
         }
         writer.write_manifest_file().await.unwrap()
+    }
+
+    /// Six files of 120 `MiB`, as compaction writes them at a target of 128 `MiB`, are a finding at
+    /// the default target and none at a warehouse target of 128 `MiB`. The table's target wins.
+    #[tokio::test]
+    async fn the_warehouse_file_size_target_decides_which_files_are_small() {
+        let file_io = FileIO::new_with_memory();
+        let storage = storage().await;
+        let manifest = data_manifest_of_sizes(&file_io, &[120 * MIB; 6]).await;
+        manifest_list(&file_io, vec![manifest]).await;
+        copy(&file_io, &storage, DATA_MANIFEST_PATH).await;
+        copy(&file_io, &storage, LIST_PATH).await;
+        let bytes = i64::try_from(720 * MIB).unwrap();
+        let findings = async |table_target: Option<u64>, file_size_bytes| {
+            let properties = table_target
+                .map(|target| {
+                    (
+                        TableProperties::PROPERTY_WRITE_TARGET_FILE_SIZE_BYTES.to_string(),
+                        target.to_string(),
+                    )
+                })
+                .into_iter()
+                .collect();
+            let targets = TableHealthTargets {
+                file_size_bytes,
+                ..TableHealthTargets::default()
+            };
+            let outcome = measured_at(
+                &metadata_with_summary(properties, Some(summary([6, 0, 60, bytes, 0, 0]))),
+                storage.clone(),
+                &ProgressTracker::new(),
+                &targets,
+            )
+            .await
+            .unwrap();
+            match outcome {
+                MeasureOutcome::Measured(measurement) => measurement.findings,
+                MeasureOutcome::NotMeasurable(reason) => panic!("not measurable: {reason:?}"),
+            }
+        };
+        let small_at_512_mib = vec![Finding {
+            kind: FindingKind::FilesToCompact,
+            severity: Severity::Info,
+            evidence: serde_json::json!({
+                "groups": 1,
+                "files": 6,
+                "bytes": bytes,
+                "examples": [{"files": 6, "bytes": bytes}],
+            }),
+            thresholds: serde_json::json!({
+                "target-file-size-bytes": 512 * MIB,
+                "min-file-size-bytes": 384 * MIB,
+                "max-file-size-bytes": 966_367_641,
+                "min-files": 5,
+            }),
+        }];
+
+        assert_eq!(findings(None, 512 * MIB).await, small_at_512_mib);
+        assert_eq!(findings(None, 128 * MIB).await, []);
+        assert_eq!(findings(Some(512 * MIB), 128 * MIB).await, small_at_512_mib);
+        assert_eq!(findings(Some(128 * MIB), 512 * MIB).await, []);
     }
 
     /// The findings of a table whose current spec 1 partitions by `id`, with data files of

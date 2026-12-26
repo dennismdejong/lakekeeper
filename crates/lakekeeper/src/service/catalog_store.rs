@@ -51,9 +51,9 @@ use crate::{
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
-            ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
-            TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
-            TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
+            ProjectTaskScheduleState, RetryDecision, RunningTableTask, RunningTableTasksRequest,
+            Task, TaskAttemptId, TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInput,
+            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
             TaskScheduleFilter, TaskScheduleId, TaskScheduleStoreError, TaskScheduleUpsert,
             TriggerTaskScheduleError, UpsertTaskScheduleError,
         },
@@ -648,12 +648,10 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<RenamedWarehouse, CatalogRenameWarehouseError>;
 
-    /// Return a list of all warehouse in a project
+    /// Return the warehouses of a project whose status is in `status_filter`.
     async fn list_warehouses_impl(
         project_id: &ProjectId,
-        // If None, return only active warehouses
-        // If Some, return only warehouses with any of the statuses in the set
-        status_filter: Option<Vec<WarehouseStatus>>,
+        status_filter: &[WarehouseStatus],
         state: Self::State,
     ) -> std::result::Result<Vec<ResolvedWarehouse>, CatalogListWarehousesError>;
 
@@ -694,8 +692,11 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<ResolvedWarehouse, SetWarehouseStatusError>;
 
+    /// Replace the storage profile and secret of a warehouse if its version equals
+    /// `expected_version`, and fail with `WarehouseConcurrentUpdate` otherwise.
     async fn update_storage_profile_impl<'a>(
         warehouse_id: WarehouseId,
+        expected_version: WarehouseVersion,
         storage_profile: StorageProfile,
         storage_secret_id: Option<SecretId>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
@@ -731,9 +732,10 @@ where
     ) -> std::result::Result<(), EnsureWarehouseSpecMutableError>;
 
     // ---------------- Namespace Management ----------------
-    // Should only return namespaces if the warehouse is active.
+    /// Return namespaces only if the status of the warehouse is in `warehouse_status`.
     async fn list_namespaces_impl<'a>(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         query: &ListNamespacesQuery,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<CatalogListNamespacesResponse, CatalogListNamespaceError>;
@@ -868,8 +870,10 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> std::result::Result<u64, CatalogBackendError>;
 
+    /// Return tabulars only if the status of the warehouse is in `warehouse_status`.
     async fn list_tabulars_impl(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         namespace_id: Option<NamespaceId>, // Filter by namespace
         list_flags: TabularListFlags,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
@@ -950,17 +954,25 @@ where
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
     ) -> std::result::Result<ViewOrTableInfo, MarkTabularAsDeletedError>;
 
-    /// Drops staged and non-staged tables and views, in active and inactive warehouses.
+    /// Drops staged and non-staged tables and views, in active and inactive warehouses. With
+    /// `expected_name`, drops the tabular only if it still has that namespace and name, and
+    /// fails with [`ConcurrentUpdateError`] if it does not.
     ///
     /// Returns the table location
     async fn drop_tabular_impl<'a>(
         warehouse_id: WarehouseId,
         tabular_id: TabularId,
         force: bool,
+        expected_name: Option<TabularName<'_>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Location, DropTabularError>;
 
     // ---------------- Table Management ----------------
+    /// Creates a table, replacing a staged table of the same name. Returns the created table,
+    /// with the properties of its metadata, and the id of the staged table it replaced.
+    ///
+    /// Writes the catalog rows only: [`InsertedTable`](crate::service::InsertedTable) creates a
+    /// table with its authorizer record, bootstrap grants and health check.
     async fn create_table_impl<'a>(
         table_creation: TableCreation<'_>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
@@ -1022,6 +1034,14 @@ where
         table_ids: &[TableId],
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> Result<crate::service::table_health::HealthCommitState>;
+
+    /// See [`CatalogTableHealthOps::table_maintained_since`].
+    async fn table_maintained_since_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        measured_snapshots: &HashSet<i64>,
+        transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>>;
 
     /// See [`CatalogTableHealthOps::delete_table_health`].
     async fn delete_table_health_impl<'a>(
@@ -1735,6 +1755,11 @@ where
         request: TaskQueueDemandRequest<'_>,
         state: Self::State,
     ) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, CatalogBackendError>;
+
+    async fn running_table_tasks_impl(
+        request: RunningTableTasksRequest<'_>,
+        state: Self::State,
+    ) -> std::result::Result<Vec<RunningTableTask>, CatalogBackendError>;
 
     async fn resolve_tasks_impl(
         scope: TaskResolveScope,

@@ -2,6 +2,7 @@
 //! [`crate::service::table_health`].
 
 use std::{
+    collections::HashSet,
     future::Future,
     ops::ControlFlow,
     sync::{Arc, LazyLock},
@@ -14,6 +15,7 @@ use iceberg::{
 };
 use iceberg_ext::catalog::rest::{ErrorModel, IcebergErrorResponse};
 use lakekeeper_io::{Location, StorageBackend};
+use lakekeeper_maintenance_rules::targets::{TableHealthTargetOverrides, TableHealthTargets};
 use lakekeeper_manifest::{
     manifest_reader::{LakekeeperIoProvider, ManifestReader},
     progress_tracker::ProgressTracker,
@@ -24,11 +26,11 @@ use tracing::Instrument;
 use utoipa::{PartialSchema, ToSchema};
 
 use super::{
-    FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope, RetryDecision,
-    ScheduleTaskMetadata, SpecializedTask, TaskCheckState, TaskConfig, TaskData, TaskEntity,
-    TaskExecutionDetails, TaskQueueName, TaskQueueRegistry, UserConfiguration, UserScheduling,
-    WarehouseTaskEntityId, heartbeat::with_heartbeat, retry_backoff,
-    table_health_enumeration_queue,
+    CancelTasksFilter, FailedAttempt, OnWarehouseDelete, QueueRegistration, QueueScope,
+    RegisteredTaskQueues, RetryDecision, ScheduleTaskMetadata, SpecializedTask, TaskCheckState,
+    TaskConfig, TaskData, TaskEntity, TaskExecutionDetails, TaskQueueName, TaskQueueRegistry,
+    UserConfiguration, UserScheduling, WarehouseTaskEntityId, heartbeat::with_heartbeat,
+    retry_backoff, table_health_enumeration_queue,
 };
 use crate::{
     CONFIG, CancellationToken, WarehouseId,
@@ -40,12 +42,14 @@ use crate::{
     server::{maybe_get_secret, tables::CommitContext},
     service::{
         ArcProjectId, CatalogStore, CatalogTableHealthOps, CatalogTableOps, CatalogTaskOps,
-        CatalogWarehouseOps, NamedEntity, SecretStore, TableInfo, Transaction, WarehouseStatus,
+        CatalogWarehouseOps, NamedEntity, SecretStore, TableId, TableInfo, Transaction,
+        WarehouseStatus,
         table_health::{
             EarlierMeasurement, HealthSwitch, MEASUREMENT_VERSION, MeasureError, MeasureOutcome,
             NotMeasurableReason, PROPERTY_HEALTH_ENABLED, TableHealthWrite,
             TableHealthWriteOutcome, health_switch, measure,
         },
+        task_configs::TaskQueueConfigFilter,
     },
 };
 
@@ -327,6 +331,16 @@ async fn schedule_measurements<C: CatalogStore>(
         .map(|(table, _, _)| table.tabular_id)
         .collect::<Vec<_>>();
     let state = C::health_not_before(warehouse_id, &table_ids, transaction.transaction()).await?;
+    // A waiting measurement of an earlier table under the same id would take the place of the
+    // new table's: only one task per table and queue waits.
+    if !state.earlier_holder_tasks.is_empty() {
+        TableHealthTask::cancel_scheduled_tasks::<C>(
+            CancelTasksFilter::TaskIds(state.earlier_holder_tasks.clone()),
+            transaction.transaction(),
+            false,
+        )
+        .await?;
+    }
     let now = chrono::Utc::now();
     let mut off_for_table = vec![];
     let mut tasks = vec![];
@@ -438,6 +452,8 @@ pub(crate) async fn register<C: CatalogStore, S: SecretStore>(
     secret_store: S,
     poll_interval: Duration,
 ) {
+    // Shares the registry's state, so workers also see the queues registered after this one.
+    let queues = registry.registered_task_queues();
     // The registered payload type only validates the payload of a manual schedule; workers
     // read the stored payload as `HealthQueuePayload`.
     registry
@@ -446,10 +462,12 @@ pub(crate) async fn register<C: CatalogStore, S: SecretStore>(
             worker_fn: Arc::new(move |cancellation_token| {
                 let catalog_state = catalog_state.clone();
                 let secret_store = secret_store.clone();
+                let queues = queues.clone();
                 Box::pin(async move {
                     table_health_worker::<C, S>(
                         catalog_state,
                         secret_store,
+                        queues,
                         poll_interval,
                         cancellation_token,
                     )
@@ -472,6 +490,7 @@ pub(crate) async fn register<C: CatalogStore, S: SecretStore>(
 async fn table_health_worker<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secret_state: S,
+    queues: RegisteredTaskQueues,
     poll_interval: Duration,
     cancellation_token: CancellationToken,
 ) {
@@ -506,7 +525,7 @@ async fn table_health_worker<C: CatalogStore, S: SecretStore>(
             )
         };
 
-        run::<C, S>(catalog_state.clone(), &secret_state, &task)
+        run::<C, S>(catalog_state.clone(), &secret_state, &queues, &task)
             .instrument(span.or_current())
             .await;
     }
@@ -516,6 +535,7 @@ async fn table_health_worker<C: CatalogStore, S: SecretStore>(
 async fn run<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secret_state: &S,
+    queues: &RegisteredTaskQueues,
     task: &TableHealthTask,
 ) {
     let table = task.task_metadata.warehouse_task_sub_entity().map(
@@ -532,7 +552,7 @@ async fn run<C: CatalogStore, S: SecretStore>(
         None => (String::new(), String::new(), ""),
     };
 
-    match measure_task::<C, S>(catalog_state.clone(), secret_state, task).await {
+    match measure_task::<C, S>(catalog_state.clone(), secret_state, queues, task).await {
         Ok(RunEnd::Skipped(reason)) => {
             tracing::info!(%warehouse_id, %table_id, table_name, "Table health not measured: {reason}");
             task.record_success::<C>(catalog_state, Some(reason)).await;
@@ -604,6 +624,7 @@ async fn finish_in_transaction<C: CatalogStore>(
             serde_json::to_string(reason).expect("the reason serializes")
         ),
     };
+    let measured_snapshots = scan.measured_snapshots;
     let write = TableHealthWrite {
         warehouse_id,
         table_id,
@@ -652,9 +673,22 @@ async fn finish_in_transaction<C: CatalogStore>(
             next_run.location_changed.then_some(next_run.not_before)
         }
     };
+    let follow_up = match follow_up {
+        Some(not_before) => Some(
+            follow_up_of_commit::<C>(
+                warehouse_id,
+                table_id,
+                &measured_snapshots,
+                not_before,
+                &mut transaction,
+            )
+            .await?,
+        ),
+        None => None,
+    };
     task.record_success_in_transaction::<C>(transaction.transaction(), Some(&message))
         .await;
-    if let Some(next_not_before) = follow_up {
+    if let Some((next_not_before, reason)) = follow_up {
         TableHealthTask::schedule_task::<C>(
             ScheduleTaskMetadata {
                 project_id: task.task_metadata.project_id.clone(),
@@ -663,13 +697,37 @@ async fn finish_in_transaction<C: CatalogStore>(
                 entity: task.task_metadata.entity.clone(),
                 resource_demand: None,
             },
-            HealthQueuePayload::new(HealthRunReason::Commit),
+            HealthQueuePayload::new(reason),
             transaction.transaction(),
         )
         .await?;
     }
     transaction.commit().await?;
     Ok(())
+}
+
+/// The follow-up of a run during which a commit changed the table: due at `not_before`, and within
+/// [`MAINTENANCE_DELAY`] of the last commit if the table was maintained since the `measured`
+/// snapshots. The commit's schedule leaves a running measurement to its finish, so the finish
+/// keeps the commit's hour.
+async fn follow_up_of_commit<C: CatalogStore>(
+    warehouse_id: WarehouseId,
+    table_id: TableId,
+    measured: &HashSet<i64>,
+    not_before: chrono::DateTime<chrono::Utc>,
+    transaction: &mut C::Transaction,
+) -> Result<(chrono::DateTime<chrono::Utc>, HealthRunReason)> {
+    // Counted from the last commit, which is the maintenance or came after it.
+    let maintained_at =
+        C::table_maintained_since(warehouse_id, table_id, measured, transaction.transaction())
+            .await?;
+    Ok(match maintained_at {
+        Some(at) => (
+            not_before.min(at + MAINTENANCE_DELAY),
+            HealthRunReason::Maintenance,
+        ),
+        None => (not_before, HealthRunReason::Commit),
+    })
 }
 
 /// Time from the end of a run to the earliest next run: [`INTERVAL_PER_SCAN_TIME`] times the scan
@@ -692,6 +750,8 @@ struct ScanEnd {
     scan_duration: Duration,
     /// The metadata location that was measured.
     metadata_location: Location,
+    /// The snapshot ids of the measured metadata.
+    measured_snapshots: HashSet<i64>,
 }
 
 /// A task whose entity is not a table fails, so it is retried until a worker that knows it picks
@@ -720,6 +780,7 @@ enum RunEnd {
 async fn measure_task<C: CatalogStore, S: SecretStore>(
     catalog_state: C::State,
     secret_state: &S,
+    queues: &RegisteredTaskQueues,
     task: &TableHealthTask,
 ) -> Result<RunEnd> {
     let Some((warehouse_id, &WarehouseTaskEntityId::Table { table_id }, _)) =
@@ -751,7 +812,9 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
     .await?;
     transaction.commit().await?;
     let Some(table) = tables.into_iter().find(|table| table.table_id == table_id) else {
-        return Ok(RunEnd::Skipped("The table no longer exists."));
+        return Ok(RunEnd::Skipped(
+            "The table no longer exists or the warehouse is inactive.",
+        ));
     };
     let Some(metadata_location) = table.metadata_location else {
         return Ok(RunEnd::Skipped("The table is staged."));
@@ -769,6 +832,8 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
         return Ok(RunEnd::Skipped("Table health is off for the table."));
     }
 
+    let targets =
+        warehouse_health_targets::<C>(queues, warehouse_id, catalog_state.clone()).await?;
     let secret = maybe_get_secret(warehouse.storage_secret_id, secret_state).await?;
     let storage = warehouse
         .storage_profile
@@ -783,8 +848,36 @@ async fn measure_task<C: CatalogStore, S: SecretStore>(
         &table.table_metadata,
         &metadata_location,
         &reader,
+        &targets,
     )
     .await
+}
+
+/// The targets that table health judges the warehouse's tables by: what the saved configs declare
+/// ([`TaskConfig::table_health_targets`]) of the queues whose targets this process reads, and the
+/// default where none declares a value.
+///
+/// # Errors
+/// Returns an error if a config cannot be read from the store or cannot be parsed: with the
+/// defaults, health would judge the tables by other values than their maintenance.
+pub async fn warehouse_health_targets<C: CatalogStore>(
+    queues: &RegisteredTaskQueues,
+    warehouse_id: WarehouseId,
+    catalog_state: C::State,
+) -> Result<TableHealthTargets> {
+    let filter = TaskQueueConfigFilter::WarehouseId { warehouse_id };
+    let mut overrides = TableHealthTargetOverrides::default();
+    for (queue_name, table_health_targets) in queues.table_health_targets_fns().await {
+        let Some(saved) =
+            C::get_task_queue_config(&filter, queue_name, catalog_state.clone()).await?
+        else {
+            continue;
+        };
+        let declared =
+            table_health_targets(saved.queue_config.config).map_err(IcebergErrorResponse::from)?;
+        overrides = overrides.or(declared);
+    }
+    Ok(overrides.into())
 }
 
 /// Measure the table within the queue's run time limit, heartbeating while the scan runs.
@@ -794,6 +887,7 @@ async fn scan<C: CatalogStore>(
     metadata: &TableMetadata,
     metadata_location: &Location,
     reader: &ManifestReader<WarehouseStorage>,
+    targets: &TableHealthTargets,
 ) -> Result<RunEnd> {
     let tracker = ProgressTracker::new();
     let max_run_time = task.config.as_ref().map_or_else(
@@ -808,6 +902,7 @@ async fn scan<C: CatalogStore>(
             metadata_location,
             reader,
             &tracker,
+            targets,
             now_ms,
         ));
         tokio::select! {
@@ -846,18 +941,20 @@ async fn scan<C: CatalogStore>(
         return Ok(RunEnd::NotActive);
     };
     let scan_duration = started.elapsed();
-
-    match result {
-        Ok(outcome) => Ok(RunEnd::Ended(ScanEnd {
+    let ended = |outcome| {
+        Ok(RunEnd::Ended(ScanEnd {
             outcome,
             scan_duration,
             metadata_location: metadata_location.clone(),
-        })),
-        Err(MeasureError::Cancelled) if deadline_reached => Ok(RunEnd::Ended(ScanEnd {
-            outcome: MeasureOutcome::NotMeasurable(NotMeasurableReason::TimeLimit),
-            scan_duration,
-            metadata_location: metadata_location.clone(),
-        })),
+            measured_snapshots: metadata.snapshots().map(|s| s.snapshot_id()).collect(),
+        }))
+    };
+
+    match result {
+        Ok(outcome) => ended(outcome),
+        Err(MeasureError::Cancelled) if deadline_reached => ended(MeasureOutcome::NotMeasurable(
+            NotMeasurableReason::TimeLimit,
+        )),
         Err(MeasureError::Cancelled) => Ok(RunEnd::Stopped),
         Err(MeasureError::Read(e)) => Err(ErrorModel::internal(
             "Failed to read the table's metadata files.",

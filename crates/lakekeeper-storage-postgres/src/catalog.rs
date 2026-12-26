@@ -56,13 +56,14 @@ use lakekeeper::{
         SetWarehouseManagedByError, SetWarehouseProtectedError, SetWarehouseStatusError,
         StagedTableId, SyncFor, SyncRoleMembersError, SyncRoleMembersResult,
         SyncUserRoleAssignmentsError, SyncUserRoleAssignmentsResult, TableCommit, TableCreation,
-        TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags, Tag,
-        TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource, TagTarget,
-        TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UniqueMembers, UniqueRoles,
-        UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
+        TableId, TableIdent, TableInfo, TabularId, TabularIdentBorrowed, TabularListFlags,
+        TabularName, Tag, TagAttachmentFilter, TagDefinition, TagDefinitionId, TagId, TagSource,
+        TagTarget, TagWithName, TagsToRead, TaskDetails, TaskList, Transaction, UniqueMembers,
+        UniqueRoles, UpdateRoleError, UpdateTagDefinitionError, UpdateTagDefinitionRequest,
         UpdateWarehouseStorageProfileError, UpdatedNamespaceProperties, UpdatedWarehouseStorage,
         UserMembershipEntry, UserUpsertMode, ViewCommit, ViewId, ViewInfo, ViewOrTableDeletionInfo,
         ViewOrTableInfo, WarehouseFormatVersionPolicy, WarehouseId, WarehouseStatus,
+        WarehouseVersion,
         authn::UserId,
         authz::{
             AppliedGrants, GrantCandidate, GrantFilter, GrantResource, GrantRevokeCandidates,
@@ -79,9 +80,9 @@ use lakekeeper::{
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
-            ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
-            TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
-            TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
+            ProjectTaskScheduleState, RetryDecision, RunningTableTask, RunningTableTasksRequest,
+            Task, TaskAttemptId, TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInput,
+            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
             TaskScheduleFilter, TaskScheduleId, TaskScheduleStoreError, TaskScheduleUpsert,
             TriggerTaskScheduleError, UpsertTaskScheduleError,
         },
@@ -144,8 +145,8 @@ use crate::{
         get_task_queue_config, list_project_task_schedule_states, list_task_schedules, list_tasks,
         materialize_due_task_schedules, pick_task_with_retry_policy, queue_task_batch,
         record_failure, record_success, reparent_pending_task, request_tasks_stop,
-        reschedule_tasks_for, resolve_tasks, set_task_queue_config, task_queue_demand,
-        task_queue_oldest_due, trigger_task_schedule, upsert_task_schedule,
+        reschedule_tasks_for, resolve_tasks, running_table_tasks, set_task_queue_config,
+        task_queue_demand, task_queue_oldest_due, trigger_task_schedule, upsert_task_schedule,
     },
     user::{create_or_update_user, delete_user, list_users, search_user},
     warehouse::{
@@ -209,10 +210,11 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_namespaces_impl<'a>(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         query: &ListNamespacesQuery,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> std::result::Result<CatalogListNamespacesResponse, CatalogListNamespaceError> {
-        list_namespaces(warehouse_id, query, transaction).await
+        list_namespaces(warehouse_id, warehouse_status, query, transaction).await
     }
 
     async fn create_namespace_impl<'a>(
@@ -327,9 +329,18 @@ impl CatalogStore for super::PostgresBackend {
         warehouse_id: WarehouseId,
         tabular_id: TabularId,
         force: bool,
+        expected_name: Option<TabularName<'_>>,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'a>,
     ) -> std::result::Result<Location, DropTabularError> {
-        drop_tabular(warehouse_id, tabular_id, force, None, transaction).await
+        drop_tabular(
+            warehouse_id,
+            tabular_id,
+            force,
+            expected_name,
+            None,
+            transaction,
+        )
+        .await
     }
 
     async fn get_tabular_infos_by_ident_impl(
@@ -467,6 +478,21 @@ impl CatalogStore for super::PostgresBackend {
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> Result<HealthCommitState> {
         crate::table_health::health_not_before(warehouse_id, table_ids, transaction).await
+    }
+
+    async fn table_maintained_since_impl<'a>(
+        warehouse_id: WarehouseId,
+        table_id: TableId,
+        measured_snapshots: &HashSet<i64>,
+        transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>> {
+        crate::table_health::table_maintained_since(
+            warehouse_id,
+            table_id,
+            measured_snapshots,
+            transaction,
+        )
+        .await
     }
 
     async fn delete_table_health_impl<'a>(
@@ -1236,7 +1262,7 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_warehouses_impl(
         project_id: &ProjectId,
-        status_filter: Option<Vec<WarehouseStatus>>,
+        status_filter: &[WarehouseStatus],
         catalog_state: Self::State,
     ) -> std::result::Result<Vec<ResolvedWarehouse>, CatalogListWarehousesError> {
         list_warehouses(project_id, status_filter, &catalog_state.read_pool()).await
@@ -1306,12 +1332,14 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn update_storage_profile_impl<'a>(
         warehouse_id: WarehouseId,
+        expected_version: WarehouseVersion,
         storage_profile: StorageProfile,
         storage_secret_id: Option<SecretId>,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> std::result::Result<UpdatedWarehouseStorage, UpdateWarehouseStorageProfileError> {
         update_storage_profile(
             warehouse_id,
+            expected_version,
             storage_profile,
             storage_secret_id,
             transaction,
@@ -1377,6 +1405,7 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_tabulars_impl(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         namespace_id: Option<NamespaceId>,
         list_flags: TabularListFlags,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
@@ -1386,6 +1415,7 @@ impl CatalogStore for super::PostgresBackend {
     {
         list_tabulars(
             warehouse_id,
+            warehouse_status,
             namespace_id,
             list_flags,
             &mut **transaction,
@@ -1500,6 +1530,13 @@ impl CatalogStore for super::PostgresBackend {
         state: Self::State,
     ) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, CatalogBackendError> {
         task_queue_oldest_due(&state.read_pool(), request).await
+    }
+
+    async fn running_table_tasks_impl(
+        request: RunningTableTasksRequest<'_>,
+        state: Self::State,
+    ) -> std::result::Result<Vec<RunningTableTask>, CatalogBackendError> {
+        running_table_tasks(&state.read_pool(), request).await
     }
 
     async fn resolve_tasks_impl(

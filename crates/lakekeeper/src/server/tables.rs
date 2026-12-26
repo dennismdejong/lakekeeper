@@ -13,7 +13,7 @@ use iceberg::{
     },
 };
 use iceberg_ext::{
-    catalog::rest::LoadCredentialsResponse,
+    catalog::rest::{IcebergErrorResponse, LoadCredentialsResponse},
     configs::{
         ParseFromStr,
         table::{TableProperties as TableConfigProperties, general},
@@ -78,14 +78,13 @@ use crate::{
     },
     service::{
         ArcResolvedWarehouse, AuthZTableInfo, CONCURRENT_UPDATE_ERROR_TYPE, CachePolicy,
-        CatalogIdempotencyOps, CatalogStore, CatalogTableOps, CatalogTabularOps,
-        LoadTableResponse as CatalogLoadTableResult, NamedEntity, ResolvedWarehouse, State,
-        TableCommit, TableCreation, TableId, TableIdentOrId, TableInfo, TabularId,
+        CatalogIdempotencyOps, CatalogStore, CatalogTableOps, CatalogTabularOps, InsertedTable,
+        LoadTableResponse as CatalogLoadTableResult, NamedEntity, NewTable, ResolvedWarehouse,
+        State, TableCommit, TableFiles, TableId, TableIdentOrId, TableInfo, TabularId,
         TabularIdentBorrowed, TabularListFlags, TabularNotFound, Transaction, WarehouseStatus,
         authz::{
             AuthZError, AuthZTableActionForbidden, AuthZTableOps, Authorizer, AuthzNamespaceOps,
-            CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction, GrantResource,
-            emit_bootstrap_grants_async, write_bootstrap_grants,
+            CatalogNamespaceAction, CatalogTableAction, CatalogWarehouseAction,
         },
         contract_verification::{ContractVerification, ContractVerificationOutcome},
         events::{
@@ -99,6 +98,7 @@ use crate::{
             resolve_table_batch_by_name, resolve_table_by_name,
         },
         secrets::SecretStore,
+        storage::VendEndpoint,
         tasks::{
             ScheduleTaskMetadata, TaskEntity, WarehouseTaskEntityId, table_health_queue,
             tabular_expiration_queue::{TabularExpirationPayload, TabularExpirationTask},
@@ -139,7 +139,7 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     data_access: DataAccessMode,
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
-    operation_name: &str,
+    replayed: ReplayedLoad,
     list_flags: TabularListFlags,
 ) -> Result<LoadTableResult> {
     let load_result = load_table::load_table_with_flags::<C, A, S>(
@@ -149,19 +149,10 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
         request_metadata,
         list_flags,
         TargetTags::Skip,
+        replayed.vend_endpoint(),
     )
     .await
-    // Keep the load's own status. Wrapping everything as internal turned the two
-    // outcomes a client can legitimately hit on a retry — the table was dropped
-    // or renamed since (404), the caller's read access was revoked (403) — into
-    // 500s, which reads as a server fault rather than "this key can no longer be
-    // replayed". The namespace and view replay paths already propagate.
-    .map_err(|mut e| {
-        e.error
-            .stack
-            .push(format!("Failed to replay idempotent {operation_name}"));
-        e
-    })?;
+    .map_err(|e| replay_error(e, replayed.operation_name()))?;
     match load_result {
         LoadTableResultOrNotModified::LoadTableResult(r) => Ok(r),
         LoadTableResultOrNotModified::NotModifiedResponse(_) => {
@@ -177,36 +168,69 @@ async fn replay_load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStor
     }
 }
 
+/// A route whose idempotent retry is answered by [`replay_load_table`].
+#[derive(Debug, Clone, Copy)]
+enum ReplayedLoad {
+    CreateTable,
+    RegisterTable,
+}
+
+impl ReplayedLoad {
+    /// The REST operation, as a replay error names it.
+    fn operation_name(self) -> &'static str {
+        match self {
+            Self::CreateTable => "createTable",
+            Self::RegisterTable => "registerTable",
+        }
+    }
+
+    /// The route whose response the replayed load's credentials are for.
+    fn vend_endpoint(self) -> VendEndpoint {
+        match self {
+            Self::CreateTable => VendEndpoint::CreateTable,
+            Self::RegisterTable => VendEndpoint::RegisterTable,
+        }
+    }
+}
+
+/// Mark an error of an idempotency replay with the operation it replays, keeping its status.
+///
+/// A retry whose table was dropped or renamed since, or whose table the caller may not see,
+/// answers 404, so the client sees that the key cannot be replayed.
+fn replay_error(mut error: IcebergErrorResponse, operation_name: &str) -> IcebergErrorResponse {
+    error
+        .error
+        .stack
+        .push(format!("Failed to replay idempotent {operation_name}"));
+    error
+}
+
 /// Replay a commit-table operation for idempotency.
 ///
-/// Used when an idempotency check detects a replay for `updateTable`.
+/// Used when an idempotency check detects a replay for `updateTable`. Answers
+/// with the table's current metadata location, metadata and commit `ETag`. It
+/// builds no storage config, so it vends no storage credentials.
 async fn replay_commit_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
     parameters: TableParameters,
     state: ApiContext<State<A, C, S>>,
     request_metadata: RequestMetadata,
 ) -> Result<CommitTableResponse> {
     let warehouse_id = require_warehouse_id(parameters.prefix.as_ref())?;
-    // CommitTableResponse doesn't include storage credentials, so default access mode is fine.
-    let r = replay_load_table::<C, A, S>(
+    let load_table::ActiveTableMetadata {
+        metadata_location,
+        metadata,
+    } = load_table::authorize_and_read_table_metadata::<C, A, S>(
         parameters,
-        DataAccessMode::default(),
         state,
         request_metadata,
-        "updateTable",
-        TabularListFlags::active(),
     )
-    .await?;
-    let metadata_location = r.metadata_location.ok_or_else(|| {
-        ErrorModel::internal(
-            "Missing metadata_location during idempotency replay",
-            "IdempotencyReplayFailed",
-            None,
-        )
-    })?;
+    .await
+    .map_err(|e| replay_error(e, "updateTable"))?;
+    let metadata_location = metadata_location.to_string();
     Ok(CommitTableResponse {
         etag: Some(etag::commit_etag(warehouse_id, &metadata_location)),
         metadata_location,
-        metadata: r.metadata,
+        metadata,
         config: None,
     })
 }
@@ -358,7 +382,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                     data_access,
                     state,
                     request_metadata,
-                    "registerTable",
+                    ReplayedLoad::RegisterTable,
                     TabularListFlags::active(),
                 )
                 .await;
@@ -394,9 +418,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let warehouse = warehouse.into_warehouse();
 
         // ------------------- BUSINESS LOGIC -------------------
-        let storage_profile = &warehouse.storage_profile;
-
-        require_active_warehouse(warehouse.status)?;
         let (table_metadata, storage_secret): (TableMetadata, _) =
             read_registered_metadata(&warehouse, &metadata_location, &state.v1_state.secrets)
                 .await?;
@@ -431,18 +452,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         let warehouse_scope = namespace_scope.to_warehouse_scope();
         let namespace = namespace_scope.namespace();
 
-        let table_location = parse_location(table_metadata.location(), StatusCode::BAD_REQUEST)?;
-        validate_table_properties(table_metadata.properties().keys())?;
-        storage_profile.require_allowed_location(&table_location)?;
-        // Register is the only way a table enters the warehouse without going
-        // through `createTable`, so without this the format-version policy is
-        // advisory: a v3 file could be registered into a v1/v2-only warehouse
-        // and only fail later, in whichever engine cannot read it.
-        create_table::ensure_format_version_allowed(
-            table_metadata.format_version(),
-            &warehouse.allowed_format_versions,
-        )?;
-
         let namespace_id = namespace.namespace_id();
         let table_metadata = Arc::new(table_metadata);
 
@@ -450,7 +459,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             warehouse: warehouse.clone(),
             namespace: namespace.namespace.clone(),
         });
-        let request_metadata = event_ctx.request_metadata();
 
         ensure_registered_uuid_is_free::<C>(
             warehouse_id,
@@ -475,40 +483,6 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         } else {
             None
         };
-        let mut t_write = C::Transaction::begin_write(state.v1_state.catalog.clone()).await?;
-        if let Some(previous_table_to_drop) = &previous_table_to_drop {
-            // `force = false` even where the drop was authorized as forced: protection holds.
-            let _previous_table_location = C::drop_tabular(
-                warehouse_id,
-                previous_table_to_drop.table_id(),
-                false,
-                t_write.transaction(),
-            )
-            .await?;
-        }
-
-        let tabular_id = TableId::from(table_metadata.uuid());
-
-        let (table_info, staged_table_id) = C::create_table(
-            TableCreation {
-                warehouse_id: warehouse.warehouse_id,
-                namespace_id,
-                table_ident: &table_ident,
-                table_metadata: &table_metadata,
-                metadata_location: Some(&metadata_location),
-            },
-            t_write.transaction(),
-        )
-        .await?;
-
-        table_health_queue::schedule_new_table::<C>(
-            &warehouse.project_id,
-            &table_info,
-            &table_metadata,
-            &mut t_write,
-        )
-        .await?;
-        // Insert idempotency key in the same transaction.
         let idempotency = idempotency_key.map(|key| {
             IdempotencyInfo::builder()
                 .key(key)
@@ -516,40 +490,28 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 .http_status(StatusCode::OK)
                 .build()
         });
-        let mut t_write =
-            claim_idempotency_key::<C>(t_write, warehouse_id, idempotency.as_ref()).await?;
-
-        let mut auth_needs_delete = false;
-        // Delete the previous table from authorizer if it exists and differs from the new one
-        if let Some(previous_table_to_drop) = &previous_table_to_drop {
-            if previous_table_to_drop.tabular_id != tabular_id {
-                auth_needs_delete = true;
-                authorizer
-                    .create_table(request_metadata, warehouse_id, tabular_id, namespace_id)
-                    .await?;
-            }
-        } else {
-            authorizer
-                .create_table(request_metadata, warehouse_id, tabular_id, namespace_id)
-                .await?;
-        }
-
-        // Outside the branches above on purpose. Re-registering over a table that keeps
-        // its id runs no create hook, and the drop above already took that table's grants
-        // with it, so the registered table would end up with no owner at all.
-        let bootstrap_grants = write_bootstrap_grants::<C, A>(
-            &authorizer,
-            request_metadata,
-            &GrantResource::Table {
-                warehouse_id,
-                table_id: tabular_id,
-            },
-            t_write.transaction(),
-        )
-        .await?;
-
-        // Commit the transaction
-        t_write.commit().await?;
+        // Held across the register event below, which consumes the context.
+        let dispatcher = event_ctx.dispatcher().clone();
+        let request_metadata = event_ctx.request_metadata_arc();
+        let new_table = NewTable::builder()
+            .warehouse(&warehouse)
+            .namespace_id(namespace_id)
+            .table_ident(&table_ident)
+            .table_metadata(&table_metadata)
+            .files(TableFiles::Existing {
+                metadata_location: &metadata_location,
+            })
+            .replaces(
+                previous_table_to_drop
+                    .as_ref()
+                    .map(|table| table.tabular_id),
+            )
+            .idempotency(idempotency)
+            .build();
+        let table_info = InsertedTable::<C>::insert(state.v1_state.catalog.clone(), new_table)
+            .await?
+            .commit(&authorizer, &dispatcher, &request_metadata)
+            .await?;
 
         // Keeps the replaced metadata file findable, so an operator can register it back.
         if let Some(previous_table) = &previous_table_to_drop {
@@ -559,35 +521,11 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 previous_table_id = %previous_table.tabular_id,
                 previous_metadata_location = previous_table.metadata_location.as_ref().map(tracing::field::display),
                 previous_table_location = %previous_table.location,
-                table_id = %tabular_id,
+                table_id = %table_info.tabular_id,
                 metadata_location = %metadata_location,
-                table_location = %table_location,
+                table_location = %table_info.location,
                 "Register with overwrite replaced an existing table"
             );
-        }
-
-        // Held across the register event below, which consumes the context.
-        let grant_dispatcher = event_ctx.dispatcher().clone();
-        let grant_request_metadata = event_ctx.request_metadata_arc();
-
-        // If we need to delete the previous table from authorizer
-        if auth_needs_delete && let Some(previous_table) = &previous_table_to_drop {
-            authorizer.delete_table(warehouse_id, previous_table.tabular_id).await.map_err({
-                |e| {
-                    tracing::warn!(
-                        "Failed to delete previous table {} from authorizer on overwrite via table register endpoint: {}",
-                        previous_table.tabular_id, e.error
-                    );
-                }
-            }).ok();
-        }
-
-        // If a staged table was overwritten, delete it from authorizer
-        if let Some(staged_table_id) = staged_table_id {
-            authorizer
-                .delete_table(warehouse_id, staged_table_id.0)
-                .await
-                .ok();
         }
 
         // Fire hooks
@@ -599,24 +537,12 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
             data_access,
         );
 
-        emit_bootstrap_grants_async(
-            &grant_dispatcher,
-            grant_request_metadata.clone(),
-            bootstrap_grants,
-        );
-
-        let table = resolve_created_table(
-            &state.v1_state,
-            &namespace_scope,
-            table_info,
-            table_ident.clone(),
-        )
-        .await;
+        let table = resolve_created_table(&state.v1_state, &namespace_scope, table_info).await;
         let table = table.map_err(|error| {
             let refusal = AuthZError::from(error);
             register_table::record_refused_load(
-                &grant_request_metadata,
-                &grant_dispatcher,
+                &request_metadata,
+                &dispatcher,
                 warehouse_id,
                 &table_ident,
                 refusal,
@@ -625,13 +551,13 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         register_table::registered_table_result(
             register_table::RegisteredTable::builder()
                 .authorizer(&authorizer)
-                .request_metadata(&grant_request_metadata)
-                .dispatcher(&grant_dispatcher)
+                .request_metadata(&request_metadata)
+                .dispatcher(&dispatcher)
                 .warehouse(&warehouse)
                 .table(&table)
                 .table_metadata(table_metadata)
                 .metadata_location(metadata_location_str)
-                .table_location(&table_location)
+                .table_location(&table.tabular().location)
                 .data_access(data_access)
                 .storage_secret(storage_secret_ref)
                 .build(),
@@ -731,7 +657,8 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
                 event_ctx.request_metadata(),
                 tabular_info,
             )
-            .await?;
+            .await?
+            .release(VendEndpoint::LoadTableCredentials, &state.v1_state.events);
 
         let storage_credentials = storage_config
             .storage_credentials(&tabular_info.location)
@@ -907,7 +834,7 @@ impl<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>
         match delete_profile {
             TabularDeleteProfile::Hard {} => {
                 let location =
-                    C::drop_tabular(warehouse_id, table_id, force, t.transaction()).await?;
+                    C::drop_tabular(warehouse_id, table_id, force, None, t.transaction()).await?;
 
                 if purge_requested {
                     TabularPurgeTask::schedule_task::<C>(
@@ -2152,7 +2079,7 @@ pub(crate) fn determine_table_ident(
     Ok(identifier.clone())
 }
 
-pub(super) fn parse_location(location: &str, code: StatusCode) -> Result<Location> {
+pub(crate) fn parse_location(location: &str, code: StatusCode) -> Result<Location> {
     Location::from_str(location)
         .map_err(|e| {
             ErrorModel::builder()
@@ -2256,7 +2183,7 @@ pub(crate) fn validate_table_or_view_ident(table: &TableIdent) -> Result<()> {
 
 /// Validates the identifier of a new table or view, and the destination of a table, view or
 /// generic-table rename.
-pub(crate) fn validate_table_or_view_ident_creation(table: &TableIdent) -> Result<()> {
+pub fn validate_table_or_view_ident_creation(table: &TableIdent) -> Result<()> {
     validate_table_or_view_ident(table)?;
     validate_new_tabular_name(&table.name)
 }

@@ -4153,6 +4153,7 @@ dependencies = [
  "lakekeeper",
  "lakekeeper-authz-openfga",
  "lakekeeper-io",
+ "lakekeeper-maintenance-rules",
  "lakekeeper-storage-postgres",
  "maplit",
  "mockall",
@@ -4248,15 +4249,18 @@ version = "0.15.0"
 dependencies = [
  "apache-avro",
  "fastrand",
+ "flate2",
  "futures",
  "iceberg",
  "lakekeeper-io",
  "serde_json",
+ "snap",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
  "tryhard",
+ "zstd 0.13.5",
 ]
 
 [[package]]
