@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use super::{
     AdlsStorageRoot, AdlsTableConfigContext, AzCredential, MAX_ONELAKE_SAS_TOKEN_VALIDITY_SECONDS,
-    SasMintContext, adls_catalog_config, adls_lakekeeper_io, generate_adls_table_config,
-    iceberg_expiration_property_key, iceberg_sas_property_key,
+    SasMintContext, SasService, adls_catalog_config, adls_lakekeeper_io,
+    generate_adls_table_config, iceberg_expiration_property_key, iceberg_sas_property_key,
     lakekeeper_io_from_vended_adls_table_config, validate_sas_token_validity_seconds,
 };
 use crate::{
@@ -618,7 +618,7 @@ impl OneLakeProfile {
     /// Fails if a SAS token cannot be generated, or if a `SharedAccessKey`
     /// credential reaches this path (defense-in-depth — `normalize` should
     /// have rejected it at warehouse creation time).
-    pub async fn generate_table_config(
+    pub(in crate::service::storage) async fn generate_table_config(
         &self,
         data_access: DataAccessMode,
         credential: &AzCredential,
@@ -645,9 +645,8 @@ impl OneLakeProfile {
                 self.settings.sas_enabled
             );
             return Ok(TableConfig {
-                creds: TableProperties::default(),
+                vended_credential: None,
                 config: TableProperties::default(),
-                credentials_expiration_ms: None,
                 remote_signing: None,
             });
         }
@@ -658,6 +657,7 @@ impl OneLakeProfile {
         generate_adls_table_config(AdlsTableConfigContext {
             cache_key,
             sas_mint: SasMintContext {
+                service: SasService::OneLake,
                 account_name: self.connection.sas_account(),
                 filesystem: &filesystem,
                 user_ttl: self.settings.sas_token_validity_seconds,

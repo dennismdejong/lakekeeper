@@ -562,7 +562,7 @@ impl StackitProfile {
     /// # Errors
     /// Fails if credentials cannot be vended. `StorageGRID`'s own errors are
     /// translated into STACKIT-specific advice by `explain_sts_failure`.
-    pub async fn generate_table_config(
+    pub(in crate::service::storage) async fn generate_table_config(
         &self,
         data_access: DataAccessMode,
         credential: Option<&StackitCredential>,
@@ -817,7 +817,7 @@ impl From<StackitCredential> for S3Credential {
 
 #[allow(clippy::unwrap_used)]
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Live tests against STACKIT. Skipped unless `LAKEKEEPER_TEST__STACKIT_*`

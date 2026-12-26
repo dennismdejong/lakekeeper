@@ -36,7 +36,7 @@ use crate::{
         idempotency::{IdempotencyInfo, IdempotencyKey},
         requested_objects::NamespaceDecisionScope,
         secrets::SecretStore,
-        storage::{StoragePermissions, credential_revalidate_after_ms},
+        storage::{StoragePermissions, VendEndpoint, credential_revalidate_after_ms},
     },
 };
 
@@ -82,7 +82,7 @@ pub(super) async fn create_table<C: CatalogStore, A: Authorizer + Clone, S: Secr
                 data_access.into(),
                 state,
                 request_metadata,
-                "createTable",
+                super::ReplayedLoad::CreateTable,
                 list_flags,
             )
             .await;
@@ -245,7 +245,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
     // Bound once and reused for the ETag shape below, so the tag can never
     // describe a different access scope than the config it accompanies.
     let storage_permissions = StoragePermissions::ReadWriteDelete;
-    let config = storage_profile
+    let config_handoff = storage_profile
         .generate_table_config(
             data_access,
             storage_secret_ref,
@@ -260,9 +260,10 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         .commit(&authorizer, event_ctx.dispatcher(), &request_metadata)
         .await?;
 
+    let config = config_handoff.release(VendEndpoint::CreateTable, event_ctx.dispatcher());
     let table_metadata = Arc::new(table_metadata);
     let credentials_revalidate_after_ms = config
-        .credentials_expiration_ms
+        .credentials_expiration_ms()
         .map(credential_revalidate_after_ms);
     let storage_credentials = config.storage_credentials(&table_location);
     // Full (empty) snapshot list, tagged with the delegation and permission
@@ -280,7 +281,7 @@ async fn create_table_inner<C: CatalogStore, A: Authorizer + Clone, S: SecretSto
         metadata_location: metadata_location.as_ref().map(ToString::to_string),
         metadata: table_metadata.clone(),
         remote_signing_config: config.remote_signing.clone(),
-        config: Some(load_response_config(Some(config.config))),
+        config: Some(load_response_config(Some(config.into_response_config()))),
         storage_credentials,
         labels: None,
         etag: metadata_location.as_ref().map(|loc| {

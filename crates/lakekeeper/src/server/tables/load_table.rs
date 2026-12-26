@@ -14,7 +14,7 @@ use crate::{
     },
     request_metadata::RequestMetadata,
     server::{
-        labels::{build_labels_from_tags, retain_schema_fields},
+        labels::{build_table_labels, retain_schema_fields},
         maybe_get_secret, require_warehouse_id,
         tables::{
             etag::{StorageAccess, TableETag, TableResponseShape},
@@ -24,8 +24,8 @@ use crate::{
     service::{
         ArcResolvedWarehouse, AuthZTableInfo as _, BasicTabularInfo, CachePolicy, CatalogStore,
         CatalogTableOps, CatalogWarehouseOps, LoadTableResponse as CatalogLoadTableResult,
-        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularId, TabularIdentBorrowed,
-        TabularListFlags, TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
+        ResolvedWarehouse, State, TableId, TableIdentOrId, TabularIdentBorrowed, TabularListFlags,
+        TabularNotFound, Transaction, WarehouseStatus, WarehouseVersion,
         authz::{AuthZTableOps as _, Authorizer, AuthzWarehouseOps, CatalogTableAction},
         events::{
             APIEventContext,
@@ -35,7 +35,10 @@ use crate::{
         },
         requested_objects::{RequestedLoadChain, TargetTags, resolve_load_chain},
         secrets::SecretStore,
-        storage::{StoragePermissions, TableConfig, credential_revalidate_after_ms, now_epoch_ms},
+        storage::{
+            StoragePermissions, TableConfig, TableConfigHandoff, VendEndpoint,
+            credential_revalidate_after_ms, now_epoch_ms,
+        },
     },
 };
 
@@ -53,16 +56,22 @@ pub async fn load_table<C: CatalogStore, A: Authorizer + Clone, S: SecretStore>(
         request_metadata,
         TabularListFlags::active(),
         TargetTags::Read,
+        VendEndpoint::LoadTable,
     )
     .await
 }
 
-/// [`load_table`], but with control over whether a staged table is visible.
+/// [`load_table`] with control over whether a staged table is visible, whether the response
+/// carries labels, and which route the vended credentials are released for.
+///
+/// `endpoint` is that route: `loadTable` itself, or the `createTable` or `registerTable` whose
+/// idempotent retry this load answers. Only the credential release reads it: authorization is
+/// recorded as for `loadTable`, and the `table_loaded` event is emitted whatever the route.
 ///
 /// `loadTable` itself must never serve a staged table — a client that sees one
 /// would treat an uncommitted table as real. The idempotency replay path is the
 /// exception: a `createTable` with `stage_create` returns a staged
-/// [`LoadTableResult`], and replaying that key has to reproduce it rather than
+/// [`LoadTableResult`], and replaying that key has to reproduce it, not answer
 /// 404. Staged-ness is gated twice — once when resolving the table for authz and
 /// once on the loaded row — so both have to agree.
 pub(crate) async fn load_table_with_flags<
@@ -76,6 +85,7 @@ pub(crate) async fn load_table_with_flags<
     request_metadata: RequestMetadata,
     list_flags: TabularListFlags,
     target_tags: TargetTags,
+    endpoint: VendEndpoint,
 ) -> Result<LoadTableResultOrNotModified> {
     let LoadTableRequest {
         data_access,
@@ -122,8 +132,15 @@ pub(crate) async fn load_table_with_flags<
 
     let loaded =
         read_table_metadata::<C>(&authorized, state.v1_state.catalog.clone(), &filters).await?;
-    let load_table_result =
-        build_load_table_result(authorized, loaded, &state.v1_state, data_access, &filters).await?;
+    let load_table_result = build_load_table_result(
+        authorized,
+        loaded,
+        &state.v1_state,
+        data_access,
+        &filters,
+        endpoint,
+    )
+    .await?;
     Ok(LoadTableResultOrNotModified::LoadTableResult(
         load_table_result,
     ))
@@ -190,8 +207,10 @@ struct AuthorizedTableLoad {
         CatalogTableAction,
         AuthzChecked,
     >,
-    /// Read with the decision, so the 304 check covers them: a tag change on the table, a
-    /// column or an ancestor changes the body while the metadata stays.
+    /// The tag labels are read with the decision, and the running labels come from this process's
+    /// last read of the tasks. The 304 check covers both: a tag change on the table, a column or an
+    /// ancestor, or a task that starts or ends on the table, changes the body while the metadata
+    /// stays.
     labels: Option<Labels>,
     /// Whether the read may return a staged table. It comes from the flags that authorization
     /// resolved the table with, so both gates agree.
@@ -268,11 +287,8 @@ async fn authorize_table_load<C: CatalogStore, A: Authorizer + Clone, S: SecretS
     let (event_ctx, (table_scope, storage_permissions)) =
         event_ctx.record_authorization_result(authz_result)?;
     let labels = match target_tags {
-        TargetTags::Read => {
-            let table_id = TabularId::Table(table_scope.tabular().table_id());
-            build_labels_from_tags(table_scope.tags(), table_scope.namespace(), table_id)
-                .map_err(ErrorModel::from)?
-        }
+        TargetTags::Read => build_table_labels(&table_scope, &state.running_task_labels)
+            .map_err(ErrorModel::from)?,
         TargetTags::Skip => None,
     };
     let (warehouse, _, table_info) = table_scope.into_parts();
@@ -319,6 +335,7 @@ async fn build_load_table_result<C: CatalogStore, A: Authorizer + Clone, S: Secr
     state: &State<A, C, S>,
     data_access: DataAccessMode,
     filters: &LoadTableFilters,
+    endpoint: VendEndpoint,
 ) -> Result<LoadTableResult> {
     let CatalogLoadTableResult {
         table_metadata: metadata,
@@ -357,14 +374,15 @@ async fn build_load_table_result<C: CatalogStore, A: Authorizer + Clone, S: Secr
         event_ctx.request_metadata(),
         &*resolved.table,
     )
-    .await?;
+    .await?
+    .map(|handoff| handoff.release(endpoint, &state.events));
 
     let storage_credentials = storage_config
         .as_ref()
         .and_then(|c| c.storage_credentials(&table_location));
     let credentials_revalidate_after_ms = storage_config
         .as_ref()
-        .and_then(|c| c.credentials_expiration_ms)
+        .and_then(TableConfig::credentials_expiration_ms)
         .map(credential_revalidate_after_ms);
 
     let labels = retain_schema_fields(labels, &metadata);
@@ -379,7 +397,9 @@ async fn build_load_table_result<C: CatalogStore, A: Authorizer + Clone, S: Secr
     Ok(LoadTableResult {
         metadata_location: metadata_location_ref.as_ref().map(ToString::to_string),
         metadata: metadata_ref,
-        config: Some(load_response_config(storage_config.map(|c| c.config))),
+        config: Some(load_response_config(
+            storage_config.map(TableConfig::into_response_config),
+        )),
         storage_credentials,
         remote_signing_config,
         labels,
@@ -404,7 +424,7 @@ async fn storage_config_for<S: SecretStore>(
     storage_permissions: Option<StoragePermissions>,
     request_metadata: &RequestMetadata,
     table: &impl BasicTabularInfo,
-) -> Result<Option<TableConfig>> {
+) -> Result<Option<TableConfigHandoff>> {
     let Some(storage_permissions) = storage_permissions else {
         return Ok(None);
     };

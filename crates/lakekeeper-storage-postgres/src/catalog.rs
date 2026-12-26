@@ -80,9 +80,9 @@ use lakekeeper::{
         task_configs::TaskQueueConfigFilter,
         tasks::{
             CancelTasksFilter, EnqueueOutcome, MaterializedTick, MovedTask, PickTaskRequest,
-            ProjectTaskScheduleState, RetryDecision, Task, TaskAttemptId, TaskCheckState,
-            TaskDetailsScope, TaskFilter, TaskId, TaskInput, TaskQueueDemand,
-            TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
+            ProjectTaskScheduleState, RetryDecision, RunningTableTask, RunningTableTasksRequest,
+            Task, TaskAttemptId, TaskCheckState, TaskDetailsScope, TaskFilter, TaskId, TaskInput,
+            TaskQueueDemand, TaskQueueDemandRequest, TaskQueueName, TaskResolveScope, TaskSchedule,
             TaskScheduleFilter, TaskScheduleId, TaskScheduleStoreError, TaskScheduleUpsert,
             TriggerTaskScheduleError, UpsertTaskScheduleError,
         },
@@ -145,8 +145,8 @@ use crate::{
         get_task_queue_config, list_project_task_schedule_states, list_task_schedules, list_tasks,
         materialize_due_task_schedules, pick_task_with_retry_policy, queue_task_batch,
         record_failure, record_success, reparent_pending_task, request_tasks_stop,
-        reschedule_tasks_for, resolve_tasks, set_task_queue_config, task_queue_demand,
-        task_queue_oldest_due, trigger_task_schedule, upsert_task_schedule,
+        reschedule_tasks_for, resolve_tasks, running_table_tasks, set_task_queue_config,
+        task_queue_demand, task_queue_oldest_due, trigger_task_schedule, upsert_task_schedule,
     },
     user::{create_or_update_user, delete_user, list_users, search_user},
     warehouse::{
@@ -210,10 +210,11 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_namespaces_impl<'a>(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         query: &ListNamespacesQuery,
         transaction: <Self::Transaction as Transaction<CatalogState>>::Transaction<'a>,
     ) -> std::result::Result<CatalogListNamespacesResponse, CatalogListNamespaceError> {
-        list_namespaces(warehouse_id, query, transaction).await
+        list_namespaces(warehouse_id, warehouse_status, query, transaction).await
     }
 
     async fn create_namespace_impl<'a>(
@@ -1268,7 +1269,7 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_warehouses_impl(
         project_id: &ProjectId,
-        status_filter: Option<Vec<WarehouseStatus>>,
+        status_filter: &[WarehouseStatus],
         catalog_state: Self::State,
     ) -> std::result::Result<Vec<ResolvedWarehouse>, CatalogListWarehousesError> {
         list_warehouses(project_id, status_filter, &catalog_state.read_pool()).await
@@ -1411,6 +1412,7 @@ impl CatalogStore for super::PostgresBackend {
 
     async fn list_tabulars_impl(
         warehouse_id: WarehouseId,
+        warehouse_status: &[WarehouseStatus],
         namespace_id: Option<NamespaceId>,
         list_flags: TabularListFlags,
         transaction: <Self::Transaction as Transaction<Self::State>>::Transaction<'_>,
@@ -1420,6 +1422,7 @@ impl CatalogStore for super::PostgresBackend {
     {
         list_tabulars(
             warehouse_id,
+            warehouse_status,
             namespace_id,
             list_flags,
             &mut **transaction,
@@ -1534,6 +1537,13 @@ impl CatalogStore for super::PostgresBackend {
         state: Self::State,
     ) -> std::result::Result<Option<chrono::DateTime<chrono::Utc>>, CatalogBackendError> {
         task_queue_oldest_due(&state.read_pool(), request).await
+    }
+
+    async fn running_table_tasks_impl(
+        request: RunningTableTasksRequest<'_>,
+        state: Self::State,
+    ) -> std::result::Result<Vec<RunningTableTask>, CatalogBackendError> {
+        running_table_tasks(&state.read_pool(), request).await
     }
 
     async fn resolve_tasks_impl(
