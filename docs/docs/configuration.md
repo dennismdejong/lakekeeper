@@ -111,6 +111,8 @@ Behind a connection pooler in transaction or statement pooling mode a session-le
 ALTER ROLE lakekeeper SET search_path = lakekeeper, public;
 ```
 
+A role setting applies only to new connections. Connections the pooler already holds keep the old path, so restart the pooler after the change.
+
 `lakekeeper migrate` refuses to run against the wrong schema, so a misconfigured `search_path` is caught before any data is written. If queries instead start failing with `relation ... does not exist` after a migration that succeeded, the pooler stopped applying the `search_path`: switch it to session pooling, or set the path on the role as above.
 
 Do not set `search_path` through the `options` parameter of the connection URL. It has to be percent-encoded inside the URL, and poolers reject or ignore the parameter, so it fails silently.
@@ -544,7 +546,7 @@ See [Monitoring](./monitoring.md#cache-invalidation-metrics) for the metrics and
 
 **Short-Term Credentials (STC) Cache**
 
-When Lakekeeper vends short-term credentials for cloud storage access (S3 STS, Azure SAS tokens, or GCP access tokens), these credentials can be cached to reduce load on cloud identity services and improve response times. These settings also apply to a separate cache for the credentials Lakekeeper signs S3 requests with when it assumes a role or uses its system identity, so it does not load new credentials for every signed request. Static keys of the system identity have no expiry; they are cached for 5 minutes.
+When Lakekeeper vends short-term credentials for cloud storage access (S3 STS, Azure SAS tokens, or GCP access tokens), these credentials can be cached to reduce load on cloud identity services and improve response times. These settings also apply to a separate cache for the credentials Lakekeeper signs S3 requests with when it assumes a role or uses its system identity, so it does not load new credentials for every signed request. Static keys of the system identity have no expiry; this cache keeps them for 5 minutes. Whether or not this cache is enabled, a new request or background task may use what Lakekeeper read from the AWS profile files up to 5 minutes earlier. So if Lakekeeper uses static keys from the profile files directly, without assuming a role, requests and background tasks that start at least 10 minutes after you change the keys use the new keys.
 
 | Variable | Example | Default | Description |
 |---|---|---|---|
@@ -825,6 +827,7 @@ Lakekeeper can generate detailed audit logs for all authorization events. Audit 
 | `LAKEKEEPER__AUDIT__TRACING__ENABLED` | `false` | `true` | Enable audit logging for authorization events. When enabled, all authorization checks (both successful and failed) are logged at the `INFO` level with `event_source = "audit"`. Audit logs include the actor, action, resource, and outcome. |
 | `LAKEKEEPER__AUDIT__TRACING__INCLUDE_USER_EMAIL` | `true` | `false` | Put the email of the users an audit record names on it: the actor, the subjects of its checks, the recipients of its grants. Best-effort, from the token or the [user cache](#caching); absent when not known. See [User Emails on Audit Records](./logging.md#audit-user-emails), including the note on personal data. |
 | `LAKEKEEPER__AUDIT__TRACING__INCLUDE_ROLE_SOURCE_ID` | `false` | `true` | Put a role's `source_id` next to its id and `provider_id` on audit records, read through the [role cache](#caching). Some providers let a source id be a free-form name, so it might hold personal data. See [Role Sources on Audit Records](./logging.md#audit-role-sources). |
+| `LAKEKEEPER__AUDIT__TRACING__RECORD_VENDED_CREDENTIALS` | `true` | `false` | Write an audit record for every response that hands out vended storage credentials: the table, the storage permissions, the kind of credential and when it expires. Takes effect only while `LAKEKEEPER__AUDIT__TRACING__ENABLED` is `true`. Loading a table is the most frequent request, so this can write many records. See [Operational Audit Events](./logging.md#operational-audit-events). |
 | `LAKEKEEPER__AUDIT__WEBHOOK__URL` | `http://fluent-bit:9880/` | — | Send each audit record as one JSON `POST` to this URL. Unset disables the webhook sink. The console log sink stays on. |
 | `LAKEKEEPER__AUDIT__WEBHOOK__HEADERS` | `{"Authorization":"Bearer secret"}` | `{}` | Static headers to send with every webhook request, as a JSON object. Header values are treated as secrets and are not logged. |
 | `LAKEKEEPER__AUDIT__WEBHOOK__TIMEOUT` | `5s` | `5s` | Connect and request timeout for each webhook delivery, as a duration such as `5s` or `500ms`. |

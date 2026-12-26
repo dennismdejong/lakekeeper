@@ -1,5 +1,6 @@
 use std::{collections::HashMap, fmt::Formatter, sync::Arc, time::Duration};
 
+use lakekeeper_maintenance_rules::targets::TableHealthTargetOverrides;
 use tokio::sync::RwLock;
 
 use crate::{
@@ -17,8 +18,9 @@ use crate::{
 
 pub type ValidatorFn = Arc<dyn Fn(serde_json::Value) -> serde_json::Result<()> + Send + Sync>;
 
-/// Whether a queue is exposed via the schedule endpoint, and (under
-/// `open-api`) what payload schema its request body uses.
+/// Whether a queue is exposed via the schedule endpoint, and whether the task control endpoints
+/// can move its tasks to a later time in the future. Under `open-api`, also what payload schema
+/// the schedule request body uses.
 ///
 /// Folds two coupled fields into one decision so a reader can't end up
 /// with `Disabled` + a meaningless payload schema, or `Enabled` while
@@ -27,10 +29,12 @@ pub type ValidatorFn = Arc<dyn Fn(serde_json::Value) -> serde_json::Result<()> +
 #[derive(Clone)]
 pub enum UserScheduling {
     /// Not exposed via the schedule endpoint. The `OpenAPI` patcher omits
-    /// the queue's path; the endpoint rejects manual scheduling for this
-    /// queue with `400 QueueNotUserSchedulable`. Destructive or
-    /// lifecycle-managed queues (e.g. `tabular_purge`, `tabular_expiration`)
-    /// must use this so they can't be enqueued out-of-band.
+    /// the queue's path, and the endpoint refuses to enqueue a task of this
+    /// queue with `400 QueueNotUserSchedulable`. The task control endpoints
+    /// refuse a `run-at` that moves a task of this queue to a later time in
+    /// the future, with `400 TaskCannotBeMovedLater`. Destructive or
+    /// lifecycle-managed queues (e.g. `tabular_purge`, `soft_deletion`) must
+    /// use this.
     Disabled,
     /// Exposed via the schedule endpoint. `payload_schema` shapes the
     /// per-queue request body: `None` strips the `payload` field;
@@ -48,7 +52,8 @@ pub enum UserScheduling {
 }
 
 impl UserScheduling {
-    /// Whether the queue is exposed via the schedule endpoint.
+    /// Whether the queue is exposed via the schedule endpoint, and whether the task control
+    /// endpoints can move its tasks to a later time in the future.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         !matches!(self, Self::Disabled)
@@ -119,6 +124,17 @@ pub type ConfigCheckFn = Arc<
 /// the config cannot be parsed.
 type EffectiveConfigFn = fn(serde_json::Value) -> Option<serde_json::Value>;
 
+/// The table health targets a saved config sets, see [`TaskConfig::table_health_targets`]. An
+/// error if the config cannot be parsed.
+pub(crate) type TableHealthTargetsFn =
+    fn(
+        serde_json::Value,
+    ) -> Result<TableHealthTargetOverrides, iceberg_ext::catalog::rest::ErrorModel>;
+
+fn table_health_targets_fn<T: TaskConfig>() -> TableHealthTargetsFn {
+    |raw_config| Ok(parse_queue_config::<T>(raw_config)?.table_health_targets())
+}
+
 #[derive(Clone)]
 struct RegisteredQueue {
     /// API configuration for this queue
@@ -146,6 +162,8 @@ struct RegisteredQueue {
     legacy_names: Vec<&'static TaskQueueName>,
     /// From `TaskConfig::on_warehouse_delete` at registration time.
     on_warehouse_delete: OnWarehouseDelete,
+    /// From `TaskConfig::running_label` at registration time.
+    running_label: Option<&'static str>,
     /// From `TaskConfig::max_time_since_last_heartbeat` at registration time.
     max_time_since_last_heartbeat: chrono::Duration,
     /// Named resource demand ranges autoscalers ask for.
@@ -163,6 +181,7 @@ impl std::fmt::Debug for RegisteredQueue {
             .field("payload_validator_fn", &"Fn(...)")
             .field("legacy_names", &self.legacy_names)
             .field("on_warehouse_delete", &self.on_warehouse_delete)
+            .field("running_label", &self.running_label)
             .field(
                 "max_time_since_last_heartbeat",
                 &self.max_time_since_last_heartbeat,
@@ -172,12 +191,16 @@ impl std::fmt::Debug for RegisteredQueue {
     }
 }
 
-/// A container for registered task queues that can be used for validation and API configuration.
+/// A container for registered task queues that can be used for validation and API configuration,
+/// and for the queues whose table health targets this process reads.
 /// This can be included in the Axum application state.
 #[derive(Clone, Default, Debug)]
 pub struct RegisteredTaskQueues {
     // Mapping of queue names to their configurations
     queues: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredQueue>>>,
+    // Queues whose config belongs to a warehouse, each with the function that reads the table
+    // health targets from its config
+    table_health_targets: Arc<RwLock<HashMap<&'static TaskQueueName, TableHealthTargetsFn>>>,
 }
 
 impl RegisteredTaskQueues {
@@ -220,6 +243,24 @@ impl RegisteredTaskQueues {
             .get(queue_name)?
             .effective_config_fn;
         effective_config_fn(raw_config)
+    }
+
+    /// The queues whose table health targets this process reads, each with the function that
+    /// reads them from its config: the registered queues of scope [`QueueScope::Warehouse`] and
+    /// those of [`TaskQueueRegistry::register_table_health_targets`]. Sorted by name.
+    #[must_use]
+    pub(crate) async fn table_health_targets_fns(
+        &self,
+    ) -> Vec<(&'static TaskQueueName, TableHealthTargetsFn)> {
+        let mut v: Vec<_> = self
+            .table_health_targets
+            .read()
+            .await
+            .iter()
+            .map(|(name, f)| (*name, *f))
+            .collect();
+        v.sort_unstable_by_key(|(name, _)| *name);
+        v
     }
 
     /// Get the API configuration for all registered queues
@@ -330,8 +371,9 @@ impl RegisteredTaskQueues {
     }
 
     /// Whether a registered queue accepts manual scheduling via the
-    /// `task-queue/{name}/schedule` endpoint. Returns `None` if the queue is
-    /// not registered.
+    /// `task-queue/{name}/schedule` endpoint, and so whether the task control
+    /// endpoints may move its tasks to a later time in the future. Returns
+    /// `None` if the queue is not registered.
     #[must_use]
     pub async fn is_user_schedulable(&self, queue_name: &TaskQueueName) -> Option<bool> {
         self.queues
@@ -409,6 +451,28 @@ impl RegisteredTaskQueues {
             .collect()
     }
 
+    /// The queues with a [`TaskConfig::running_label`](super::TaskConfig::running_label). Sorted
+    /// by queue name.
+    #[cfg(feature = "router")]
+    pub(crate) async fn running_label_targets(&self) -> Vec<RunningLabelTarget> {
+        let mut targets: Vec<_> = self
+            .queues
+            .read()
+            .await
+            .iter()
+            .filter_map(|(name, q)| {
+                q.running_label.map(|label| RunningLabelTarget {
+                    queue_name: name,
+                    legacy_queue_names: q.legacy_names.clone(),
+                    max_time_since_last_heartbeat: q.max_time_since_last_heartbeat,
+                    label: format!("lakekeeper.{label}.running"),
+                })
+            })
+            .collect();
+        targets.sort_unstable_by_key(|target| target.queue_name);
+        targets
+    }
+
     /// Queues whose tasks are cancelled when their warehouse is deleted, each with its
     /// legacy names. Sorted by name, so concurrent deletes cancel the queues in the same order.
     #[must_use]
@@ -458,6 +522,18 @@ pub(crate) struct DemandTarget {
     pub(crate) resource_demand: super::TaskResourceDemandRange,
 }
 
+/// A queue with a running label, and the label.
+#[cfg(feature = "router")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RunningLabelTarget {
+    pub(crate) queue_name: &'static TaskQueueName,
+    pub(crate) legacy_queue_names: Vec<&'static TaskQueueName>,
+    /// Used where no task configuration of the queue sets a heartbeat timeout.
+    pub(crate) max_time_since_last_heartbeat: chrono::Duration,
+    /// `lakekeeper.<running label>.running`.
+    pub(crate) label: String,
+}
+
 #[cfg(feature = "router")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum DemandLookupError {
@@ -488,6 +564,10 @@ impl std::fmt::Debug for RegisteredTaskQueueWorker {
 pub struct TaskQueueRegistry {
     // Mapping of queue names to their configurations
     registered_queues: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredQueue>>>,
+
+    // Queues whose config belongs to a warehouse, each with the function that reads the table
+    // health targets from its config
+    table_health_targets: Arc<RwLock<HashMap<&'static TaskQueueName, TableHealthTargetsFn>>>,
 
     // Mapping of queue names to their worker configuration
     task_workers: Arc<RwLock<HashMap<&'static TaskQueueName, RegisteredTaskQueueWorker>>>,
@@ -534,6 +614,7 @@ impl TaskQueueRegistry {
     pub fn new() -> Self {
         Self {
             registered_queues: Arc::new(RwLock::new(HashMap::new())),
+            table_health_targets: Arc::new(RwLock::new(HashMap::new())),
             task_workers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -597,11 +678,18 @@ impl TaskQueueRegistry {
                 payload_validator_fn,
                 legacy_names: T::legacy_queue_names(),
                 on_warehouse_delete: T::on_warehouse_delete(),
+                running_label: T::running_label(),
                 max_time_since_last_heartbeat: T::max_time_since_last_heartbeat(),
                 demand_classes: Vec::new(),
             },
         ) {
             tracing::warn!("Overwriting registration for queue `{queue_name}`");
+        }
+        if let QueueScope::Warehouse = scope {
+            self.table_health_targets
+                .write()
+                .await
+                .insert(queue_name, table_health_targets_fn::<T>());
         }
 
         self.task_workers.write().await.insert(
@@ -611,6 +699,19 @@ impl TaskQueueRegistry {
                 num_workers,
             },
         );
+        self
+    }
+
+    /// Makes table health in this process read the targets ([`TaskConfig::table_health_targets`])
+    /// from the warehouse configs saved for the queue [`TaskConfig::queue_name`] of `T`, without
+    /// registering the queue. Registering the queue with scope [`QueueScope::Warehouse`] does this
+    /// too. Call it in each process that runs table health workers but does not register the
+    /// queue, so that every process judges the tables by the same targets.
+    pub async fn register_table_health_targets<T: TaskConfig>(&self) -> &Self {
+        self.table_health_targets
+            .write()
+            .await
+            .insert(T::queue_name(), table_health_targets_fn::<T>());
         self
     }
 
@@ -653,7 +754,10 @@ impl TaskQueueRegistry {
         authorizer: A,
         poll_interval: Duration,
     ) -> &Self {
-        use super::{tabular_expiration_queue, tabular_purge_queue, task_log_cleanup_queue};
+        use super::{
+            table_health_enumeration_queue, table_health_queue, tabular_expiration_queue,
+            tabular_purge_queue, task_log_cleanup_queue,
+        };
 
         let catalog_state_clone_for_tabular_expiration = catalog_state.clone();
         self.register_queue::<
@@ -685,6 +789,7 @@ impl TaskQueueRegistry {
         )
         .await;
 
+        let secret_store_for_table_health = secret_store.clone();
         let catalog_state_clone_for_tabular_purge = catalog_state.clone();
         self.register_queue::<
             tabular_purge_queue::PurgeQueueConfig,
@@ -735,6 +840,16 @@ impl TaskQueueRegistry {
         })
         .await;
 
+        table_health_enumeration_queue::register::<C>(self, catalog_state.clone(), poll_interval)
+            .await;
+        table_health_queue::register::<C, S>(
+            self,
+            catalog_state,
+            secret_store_for_table_health,
+            poll_interval,
+        )
+        .await;
+
         self
     }
 
@@ -746,6 +861,7 @@ impl TaskQueueRegistry {
             // so that tasks that register later are reflected to the state
             // that previously registered tasks have a reference to.
             queues: self.registered_queues.clone(),
+            table_health_targets: self.table_health_targets.clone(),
         }
     }
 
@@ -1700,6 +1816,73 @@ mod test {
                 "{queue_name} {class:?}"
             );
         }
+    }
+
+    #[cfg(feature = "router")]
+    #[tokio::test]
+    async fn running_label_targets_list_only_queues_with_a_label() {
+        static A: LazyLock<TaskQueueName> = LazyLock::new(|| "a".into());
+        static A_LEGACY: LazyLock<TaskQueueName> = LazyLock::new(|| "old-a".into());
+        static B: LazyLock<TaskQueueName> = LazyLock::new(|| "b".into());
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+        struct ACfg {}
+        impl TaskConfig for ACfg {
+            fn queue_name() -> &'static TaskQueueName {
+                &A
+            }
+            fn legacy_queue_names() -> Vec<&'static TaskQueueName> {
+                vec![&A_LEGACY]
+            }
+            fn max_time_since_last_heartbeat() -> chrono::Duration {
+                chrono::Duration::seconds(90)
+            }
+            fn running_label() -> Option<&'static str> {
+                Some("a-label")
+            }
+        }
+
+        #[derive(Clone, Debug, Serialize, Deserialize)]
+        #[cfg_attr(feature = "open-api", derive(utoipa::ToSchema))]
+        struct BCfg {}
+        impl TaskConfig for BCfg {
+            fn queue_name() -> &'static TaskQueueName {
+                &B
+            }
+            fn max_time_since_last_heartbeat() -> chrono::Duration {
+                chrono::Duration::seconds(60)
+            }
+        }
+
+        let registration = |queue_name| QueueRegistration {
+            queue_name,
+            worker_fn: Arc::new(|_| Box::pin(async {})),
+            num_workers: 0,
+            scope: QueueScope::Warehouse,
+            user_scheduling: UserScheduling::Disabled,
+            user_configuration: UserConfiguration::Enabled,
+        };
+        let registry = TaskQueueRegistry::new();
+        registry
+            .register_queue::<ACfg, TestPayload>(registration(&A))
+            .await;
+        registry
+            .register_queue::<BCfg, TestPayload>(registration(&B))
+            .await;
+
+        assert_eq!(
+            registry
+                .registered_task_queues()
+                .running_label_targets()
+                .await,
+            vec![RunningLabelTarget {
+                queue_name: &A,
+                legacy_queue_names: vec![&A_LEGACY],
+                max_time_since_last_heartbeat: chrono::Duration::seconds(90),
+                label: "lakekeeper.a-label.running".to_string(),
+            }]
+        );
     }
 
     #[tokio::test]

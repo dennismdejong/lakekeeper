@@ -67,7 +67,7 @@ A `tag_creator` in a project can create new governance tag definitions within it
 
 ### Describe
 
-The `describe` grant allows a user to view metadata and details about an object without modifying it. This includes listing objects and viewing their properties. The `describe` grant is inherited down the object hierarchy, meaning if a user has the `describe` grant on a higher-level entity, they can also describe all child entities within it. The `describe` grant is implicitly included with the `select`, `write`, and `modify` grants.
+The `describe` grant allows a user to view metadata and details about an object without modifying it. This includes listing objects and viewing their properties. The `describe` grant is inherited down the object hierarchy, meaning if a user has the `describe` grant on a higher-level entity, they can also describe all child entities within it. The `describe` grant is implicitly included with the `select`, `write`, and `modify` grants. On a table, `describe` also allows viewing the table's health. On a warehouse or project, it also allows viewing the health and sizes of all tables in the warehouse. A `describe` grant on a namespace or a table does not allow this.
 
 ### Select
 
@@ -223,13 +223,13 @@ The file must hold a valid token when Lakekeeper starts. A missing or unreadable
 
 ## Reconciling OpenFGA against the catalog
 
-The Postgres catalog is the source of truth for *which objects exist* (projects, warehouses, namespaces, tables, views, roles). OpenFGA stores the **structural hierarchy** between those objects plus all permissions (grants, ownership, role assignments). Under normal operation Lakekeeper keeps the two in sync on every API call.
+The Postgres catalog is the source of truth for *which objects exist* (projects, warehouses, namespaces, tables, views, generic tables, roles). OpenFGA stores the **structural hierarchy** between those objects plus all permissions (grants, ownership, role assignments). Under normal operation Lakekeeper keeps the two in sync on every API call.
 
 Drift can still happen — for example after a backup/restore where Postgres and OpenFGA were snapshotted at different times, after pointing Lakekeeper at a fresh OpenFGA store, or after a rare bug. The `lakekeeper openfga reconcile` subcommand rebuilds the structural hierarchy in OpenFGA from the Postgres catalog.
 
 ```sh
 # Add any hierarchy edges the catalog implies but OpenFGA is missing.
-# Purely additive; never deletes. Safe default.
+# Purely additive; never deletes. The default.
 lakekeeper openfga reconcile --mode add-missing
 
 # Same plus delete structural tuples the catalog contradicts.
@@ -241,7 +241,9 @@ lakekeeper openfga reconcile --mode add-and-delete-drift --dry-run
 
 ### What reconcile touches
 
-Reconcile only operates on the **structural** parts of the OpenFGA store: the parent/child edges between server, projects, warehouses, namespaces, tables, views, generic tables, and roles. Ownership tuples, grants, role assignments, bootstrap admin tuples, and authorization-model bookkeeping are left alone. Tuples whose endpoints both refer to objects that *don't* exist in the catalog are also untouched — there is no anchor by which to interpret them.
+Reconcile only operates on the **structural** parts of the OpenFGA store: the parent/child edges between server, projects, warehouses, namespaces, tables, views, generic tables, and roles. Ownership tuples, grants, role assignments, bootstrap admin tuples, and authorization-model bookkeeping are left alone. Deactivated warehouses and everything in them count as part of the catalog.
+
+With `--mode add-and-delete-drift`, reconcile deletes a structural tuple that does not match the catalog if at least one of its two objects exists in the catalog. A tuple whose two objects are both missing from the catalog stays, because reconcile has nothing to compare it with.
 
 ### Repairing tabulars renamed across namespaces
 
@@ -258,7 +260,7 @@ The report's delete count is two tuples per stale edge — one per direction —
 
 ### Operational notes
 
-- Run during a low-traffic window. Reconcile does **not** stop API writes; concurrent renames/creates/deletes can produce transient inconsistencies that self-heal on the next run.
+- Run during a low-traffic window, when no objects are created, moved or deleted. Reconcile does **not** stop API writes; a change made during a run can leave wrong links until a later `--mode add-and-delete-drift` run.
 - A Postgres advisory lock prevents two reconciles from running at once. The second invocation fails fast with the lock key in the error message; you can confirm a held lock with `SELECT * FROM pg_locks WHERE locktype = 'advisory'`.
 - Use `--dry-run` first when you intend to delete drift.
 

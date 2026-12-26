@@ -12,7 +12,8 @@ use crate::{
         authz::Authorizer,
         task_configs::TaskQueueConfigFilter,
         tasks::{
-            EnqueueOutcome, TaskId, TaskQueueName, WarehouseTaskEntityId, task_log_cleanup_queue,
+            EnqueueOutcome, TaskId, TaskQueueName, WarehouseTaskEntityId, table_health_queue,
+            task_log_cleanup_queue,
         },
     },
 };
@@ -22,7 +23,23 @@ use crate::{
 #[serde(rename_all = "kebab-case")]
 pub struct SetTaskQueueConfigRequest {
     pub queue_config: QueueConfig,
+    #[cfg_attr(feature = "open-api", schema(minimum = 1))]
     pub max_seconds_since_last_heartbeat: Option<i64>,
+}
+
+/// Structural validation, independent of the queue and the authorizer.
+pub(crate) fn validate_request_shape(request: &SetTaskQueueConfigRequest) -> Result<()> {
+    if let Some(seconds) = request.max_seconds_since_last_heartbeat
+        && seconds < 1
+    {
+        return Err(ErrorModel::bad_request(
+            format!("`max-seconds-since-last-heartbeat` must be at least 1, got {seconds}"),
+            "InvalidMaxSecondsSinceLastHeartbeat",
+            None,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -118,6 +135,17 @@ pub(crate) async fn set_task_queue_config<C: CatalogStore, A: Authorizer, S: Sec
         config_check_fn(request.queue_config.0.clone())?;
     }
     let mut transaction = C::Transaction::begin_write(context.v1_state.catalog).await?;
+    if let Some(warehouse_id) = warehouse_id
+        && queue_name == &*table_health_queue::QUEUE_NAME
+    {
+        table_health_queue::apply_queue_config::<C>(
+            project_id.clone(),
+            warehouse_id,
+            &request.queue_config.0,
+            &mut transaction,
+        )
+        .await?;
+    }
     C::set_task_queue_config(
         project_id.clone(),
         warehouse_id,
@@ -147,9 +175,8 @@ pub struct ScheduleTaskRequest {
     /// `400` from the pre-check.
     pub entity: WarehouseTaskEntityId,
     /// When the task should run. Omit (or pass `null`) to run on the next
-    /// worker poll. RFC 3339 / ISO 8601 format. Must be within roughly one
-    /// year of now; further-out values return
-    /// `400 ScheduledForTooFarInFuture`.
+    /// worker poll. RFC 3339 / ISO 8601 format. Fails with
+    /// `400 ScheduledForTooFarInFuture` for a time more than 365 days in the future.
     #[serde(default)]
     #[cfg_attr(feature = "open-api", schema(example = "2026-12-31T23:59:59Z"))]
     pub scheduled_for: Option<chrono::DateTime<chrono::Utc>>,

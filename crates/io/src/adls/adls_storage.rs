@@ -21,7 +21,7 @@ use azure_storage_datalake::{
 };
 use bytes::{Bytes, BytesMut};
 use chrono::DateTime;
-use futures::{StreamExt as _, TryStreamExt as _};
+use futures::{StreamExt as _, TryStreamExt as _, future::BoxFuture};
 
 use crate::{
     DeleteBatchError, DeleteError, ErrorKind, FileInfo, IOError, InvalidLocationError,
@@ -41,6 +41,7 @@ pub struct AdlsStorage {
 
 const MAX_BYTES_PER_REQUEST: usize = 7 * 1024 * 1024;
 const DEFAULT_BYTES_PER_REQUEST: usize = 4 * 1024 * 1024;
+const READ_PARALLELISM: usize = 10;
 /// Upper bound on best-effort cleanup work spawned from `Drop`. The delete
 /// future is dropped on elapse; we still log the timeout so a partial file
 /// left behind is observable.
@@ -128,7 +129,9 @@ impl AdlsStorage {
 
         let client = self.get_filesystem_client(&adls_location)?;
 
-        let mut list_op = client.list_paths().directory(adls_location.blob_name());
+        let mut list_op = client
+            .list_paths()
+            .directory(adls_location.path().to_string());
 
         // Set maximum results per page if requested.
         // By default, ADLS returns 5000 items per page.
@@ -193,7 +196,7 @@ impl AdlsStorage {
         let client = self.get_file_client(&adls_location)?;
 
         if range_size <= MAX_BYTES_PER_REQUEST {
-            return fetch_range(&client, range, e_tag, adls_location)
+            return fetch_range(&client, range, e_tag, &adls_location)
                 .await
                 .map(|gfr| gfr.data);
         }
@@ -202,15 +205,7 @@ impl AdlsStorage {
             Some(e_tag) => e_tag.to_string(),
             None => head(&client, &adls_location).await?.etag,
         };
-        parallel_chunked_read_with_integrity(
-            &client,
-            path,
-            range.start,
-            range_size,
-            e_tag,
-            adls_location,
-        )
-        .await
+        parallel_chunked_read(&client, &adls_location, range.start, range_size, e_tag).await
     }
 }
 
@@ -484,50 +479,37 @@ impl LakekeeperStorage for AdlsStorage {
         require_key(&adls_location)?;
         let client = self.get_file_client(&adls_location)?;
 
-        let head_response = head(&client, &adls_location).await?;
-
-        // The `head` above already carries the object metadata, so it is
-        // surfaced here; a second request is not needed. Built before
-        // `adls_location` is moved into the fetch calls below.
+        // The first window is read in one ranged GET. Its `Content-Range`
+        // carries the file size and its `Last-Modified`/`ETag` describe the
+        // version served, so a file that fits the window costs one request and
+        // `info` describes exactly the bytes returned.
+        let Some(window) = fetch_first_window(&client, &adls_location).await? else {
+            // Empty file, or a response without the file size.
+            return read_via_head(&client, adls_location).await;
+        };
         let info = FileInfo::new(
-            parse_offsetdatetime(&head_response.last_modified),
+            parse_offsetdatetime(&window.last_modified),
             adls_location.location().clone(),
-            head_response
-                .content_length
-                .and_then(|cl| crate::size_to_u64(cl, adls_location.location().as_str())),
+            Some(window.total_size),
         )
-        .with_e_tag(Some(head_response.etag.clone()));
+        .with_e_tag(Some(window.etag.clone()));
 
-        let Some(content_length) = head_response.content_length else {
-            // If we do not get content_length, we cannot read in chunks,
-            // so read the file in one request. We can use `fetch_range`
-            // with `u64::MAX`, which is set by client if no range is provided
-            let bytes = fetch_range(&client, 0..u64::MAX, None, adls_location)
-                .await
-                .map(|gfr| gfr.data)?;
-            return Ok(ObjectRead { bytes, info });
-        };
-        let file_size = validate_file_size(content_length, adls_location.location().as_str())?;
-
-        let bytes = if file_size == 0 {
-            Bytes::new()
-        } else if file_size < MAX_BYTES_PER_REQUEST {
-            // If the file is small enough, read it in a single request
-            fetch_range(&client, 0..file_size as u64, None, adls_location)
-                .await
-                .map(|gfr| gfr.data)?
-        } else {
-            parallel_chunked_read_with_integrity(
+        // The bytes after the window are pinned to the window's `ETag`.
+        let bytes = crate::read_from_window(
+            std::future::ready(Ok(window.data)),
+            MAX_BYTES_PER_REQUEST,
+            window.total_size,
+            DEFAULT_BYTES_PER_REQUEST,
+            READ_PARALLELISM,
+            adls_location.location().as_str(),
+            chunk_fetcher(
                 &client,
-                path,
-                0,
-                file_size,
-                head_response.etag,
-                adls_location,
-            )
-            .await?
-        };
-
+                &adls_location,
+                MAX_BYTES_PER_REQUEST as u64,
+                window.etag,
+            ),
+        )
+        .await?;
         Ok(ObjectRead { bytes, info })
     }
 
@@ -608,14 +590,6 @@ impl LakekeeperStorage for AdlsStorage {
         path: &str,
     ) -> Result<RemoveEmptyDirectoryOutcome, DeleteError> {
         let path = path.trim_end_matches('/');
-        // URL parsing strips a trailing space, so the request would address a sibling.
-        if path.ends_with(' ') {
-            return Err(InvalidLocationError::new(
-                path.to_string(),
-                "Directory path must not end with a space".to_string(),
-            )
-            .into());
-        }
         let adls_location = AdlsLocation::try_from_str(path, true)?;
         require_key(&adls_location)?;
         let client = self.get_directory_client(&adls_location)?;
@@ -774,16 +748,17 @@ async fn head(client: &FileClient, location: &AdlsLocation) -> Result<HeadPathRe
     })
 }
 
-/// Download `range`, sending `If-Match` with `if_match` if set.
+/// Download `range`, with `If-Match: <etag>` if `if_match` is set. A file
+/// overwritten since that `ETag` fails with `ErrorKind::ConditionNotMatch`.
 async fn fetch_range(
     client: &FileClient,
     range: std::ops::Range<u64>,
     if_match: Option<&str>,
-    adls_location: AdlsLocation,
+    adls_location: &AdlsLocation,
 ) -> Result<GetFileResponse, ReadError> {
     let mut request = client.read().range(range);
-    if let Some(e_tag) = if_match {
-        request = request.if_match_condition(IfMatchCondition::Match(e_tag.to_string()));
+    if let Some(etag) = if_match {
+        request = request.if_match_condition(IfMatchCondition::Match(etag.to_string()));
     }
     request.await.map_err(|e| {
         ReadError::IOError(
@@ -793,35 +768,155 @@ async fn fetch_range(
     })
 }
 
-/// Run a parallel-chunked download over `[range_start, range_start + range_size)`. Every
-/// chunk sends `If-Match` with `e_tag`, so a file that changes during the download fails it
-/// with [`ErrorKind::ConditionNotMatch`].
-async fn parallel_chunked_read_with_integrity(
+/// The first window of a file and the metadata of the response that served it.
+struct FirstWindow {
+    data: Bytes,
+    total_size: u64,
+    last_modified: time::OffsetDateTime,
+    etag: String,
+}
+
+/// Read `[0, MAX_BYTES_PER_REQUEST)` of a file in one GET.
+///
+/// Returns `None` when the response does not give the file size: the range is
+/// unsatisfiable (`416`, an empty file), or `Content-Range` is missing or does
+/// not cover exactly the first `min(window, size)` bytes. The caller sizes the
+/// file with a `HEAD` then, so a server that ignores the range cannot truncate
+/// the read.
+async fn fetch_first_window(
     client: &FileClient,
-    error_context: &str,
+    adls_location: &AdlsLocation,
+) -> Result<Option<FirstWindow>, ReadError> {
+    let response = match client.read().range(0..MAX_BYTES_PER_REQUEST as u64).await {
+        Ok(response) => response,
+        Err(e)
+            if e.as_http_error().map(azure_core::error::HttpError::status)
+                == Some(azure_core::StatusCode::RequestedRangeNotSatisfiable) =>
+        {
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(ReadError::IOError(
+                parse_error(e, &adls_location.to_string())
+                    .with_context("Failed to download byte range."),
+            ));
+        }
+    };
+    // The SDK parses `Content-Range` without comparing it with the request.
+    let window = MAX_BYTES_PER_REQUEST as u64;
+    let Some(content_range) = response.content_range.filter(|range| {
+        let total = range.total_length();
+        range.start() == 0 && total > 0 && range.end() == window.min(total) - 1
+    }) else {
+        return Ok(None);
+    };
+    Ok(Some(FirstWindow {
+        data: response.data,
+        total_size: content_range.total_length(),
+        last_modified: response.last_modified,
+        etag: response.etag,
+    }))
+}
+
+/// Read a file after sizing it with a `HEAD`.
+async fn read_via_head(
+    client: &FileClient,
+    adls_location: AdlsLocation,
+) -> Result<ObjectRead, ReadError> {
+    let head_response = head(client, &adls_location).await?;
+
+    let info = FileInfo::new(
+        parse_offsetdatetime(&head_response.last_modified),
+        adls_location.location().clone(),
+        head_response
+            .content_length
+            .and_then(|cl| crate::size_to_u64(cl, adls_location.location().as_str())),
+    )
+    .with_e_tag(Some(head_response.etag.clone()));
+
+    let Some(content_length) = head_response.content_length else {
+        // If we do not get content_length, we cannot read in chunks,
+        // so read the file in one request. We can use `fetch_range`
+        // with `u64::MAX`, which is set by client if no range is provided
+        let bytes = fetch_range(
+            client,
+            0..u64::MAX,
+            Some(&head_response.etag),
+            &adls_location,
+        )
+        .await?
+        .data;
+        return Ok(ObjectRead { bytes, info });
+    };
+    let file_size = validate_file_size(content_length, adls_location.location().as_str())?;
+
+    let bytes = if file_size == 0 {
+        Bytes::new()
+    } else if file_size < MAX_BYTES_PER_REQUEST {
+        // If the file is small enough, read it in a single request
+        fetch_range(
+            client,
+            0..file_size as u64,
+            Some(&head_response.etag),
+            &adls_location,
+        )
+        .await?
+        .data
+    } else {
+        parallel_chunked_read(client, &adls_location, 0, file_size, head_response.etag).await?
+    };
+
+    Ok(ObjectRead { bytes, info })
+}
+
+/// Run a parallel-chunked download over `[range_start, range_start + range_size)`,
+/// every chunk with `If-Match: <if_match>`. A file overwritten while the
+/// download is in flight fails it with `ErrorKind::ConditionNotMatch`.
+async fn parallel_chunked_read(
+    client: &FileClient,
+    adls_location: &AdlsLocation,
     range_start: u64,
     range_size: usize,
-    e_tag: String,
-    adls_location: AdlsLocation,
+    if_match: String,
 ) -> Result<Bytes, ReadError> {
     if range_size == 0 {
         return Ok(Bytes::new());
     }
-    let client = client.clone();
     crate::parallel_chunked_read(
+        std::future::ready(Ok(Bytes::new())),
+        0,
         range_size,
         DEFAULT_BYTES_PER_REQUEST,
-        10,
-        error_context,
-        move |rel_start, rel_end, chunk_index| {
-            let client = client.clone();
-            let abs_start = range_start + rel_start as u64;
-            let abs_end = range_start + rel_end as u64 + 1;
-            let adls_location = adls_location.clone();
-            let e_tag = e_tag.clone();
-            async move {
-                let chunk = abs_start..abs_end;
-                let response = fetch_range(&client, chunk, Some(&e_tag), adls_location)
+        READ_PARALLELISM,
+        adls_location.location().as_str(),
+        chunk_fetcher(client, adls_location, range_start, if_match),
+    )
+    .await
+}
+
+/// Fetches the chunks of a parallel download that starts at `range_start`,
+/// each with `If-Match: <if_match>`.
+fn chunk_fetcher(
+    client: &FileClient,
+    adls_location: &AdlsLocation,
+    range_start: u64,
+    if_match: String,
+) -> impl Fn(usize, usize, usize) -> BoxFuture<'static, Result<(usize, Bytes), ReadError>>
++ Send
++ Sync
++ Clone
++ 'static {
+    let client = client.clone();
+    let adls_location = adls_location.clone();
+    move |rel_start, rel_end, chunk_index| {
+        let client = client.clone();
+        let adls_location = adls_location.clone();
+        let if_match = if_match.clone();
+        let abs_start = range_start + rel_start as u64;
+        let abs_end = range_start + rel_end as u64 + 1;
+        Box::pin(async move {
+            let response =
+                fetch_range(&client, abs_start..abs_end, Some(&if_match), &adls_location)
                     .await
                     .map_err(|e| match e {
                         ReadError::IOError(io) => ReadError::IOError(io.with_context(format!(
@@ -831,11 +926,9 @@ async fn parallel_chunked_read_with_integrity(
                             invalid_location_error
                         }
                     })?;
-                Ok((chunk_index, response.data))
-            }
-        },
-    )
-    .await
+            Ok((chunk_index, response.data))
+        })
+    }
 }
 
 /// Create the empty target file. ADLS requires an explicit `create` before
@@ -857,6 +950,11 @@ async fn append_chunk(
     chunk: Bytes,
     path: &str,
 ) -> Result<(), WriteError> {
+    // ADLS rejects an append of zero bytes, and an empty chunk leaves the file
+    // as it is.
+    if chunk.is_empty() {
+        return Ok(());
+    }
     let chunk_len = chunk.len();
     client.append(offset, chunk).await.map(|_| ()).map_err(|e| {
         WriteError::IOError(parse_error(e, path).with_context(format!(
@@ -1485,11 +1583,9 @@ mod tests {
             .read_range_of(FILE, &info_with_e_tag(None), LARGE_RANGE)
             .await
             .unwrap();
-        let read = storage.read(FILE).await.unwrap();
 
         assert_eq!(range, file_bytes(LARGE_RANGE));
         assert_eq!(range_of, file_bytes(LARGE_RANGE));
-        assert_eq!(read.bytes, file_bytes(0..FILE_SIZE));
         let one_read = vec![
             (HEAD, None),
             (GET, Some("\"0x1\"".to_string())),
@@ -1497,8 +1593,144 @@ mod tests {
         ];
         assert_eq!(
             *requests.lock().unwrap(),
-            [one_read.clone(), one_read.clone(), one_read].concat()
+            [one_read.clone(), one_read].concat()
         );
+    }
+
+    #[tokio::test]
+    async fn the_rest_of_a_read_is_pinned_to_the_etag_of_its_first_window() {
+        let (storage, requests) = file_storage("account", None).await;
+
+        let read = storage.read(FILE).await.unwrap();
+
+        assert_eq!(read.bytes, file_bytes(0..FILE_SIZE));
+        assert_eq!(read.info.e_tag(), Some("\"0x1\""));
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![(GET, None), (GET, Some("\"0x1\"".to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_changed_after_the_first_window_of_a_read_fails_the_precondition() {
+        // The first window is answered before the file changes, the rest after.
+        let (storage, requests) = file_storage("account", Some(1)).await;
+
+        let error = storage.read(FILE).await.unwrap_err();
+
+        assert_eq!(io_error(error), (ErrorKind::ConditionNotMatch, Some(412)));
+        assert_eq!(
+            *requests.lock().unwrap(),
+            vec![(GET, None), (GET, Some("\"0x1\"".to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_read_after_an_unsatisfiable_range() {
+        use axum::response::IntoResponse as _;
+
+        // A range of an empty file is unsatisfiable, so the read sizes it with a HEAD.
+        let requests = Requests::default();
+        let app = axum::Router::new().fallback({
+            let requests = requests.clone();
+            move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                let status = if method == HEAD {
+                    axum::http::StatusCode::OK
+                } else {
+                    axum::http::StatusCode::RANGE_NOT_SATISFIABLE
+                };
+                let if_match = headers
+                    .get("if-match")
+                    .map(|value| value.to_str().unwrap().to_string());
+                requests.lock().unwrap().push((method, if_match));
+                std::future::ready(
+                    (
+                        status,
+                        [
+                            ("etag", "\"0x1\""),
+                            ("last-modified", "Thu, 05 Nov 2026 10:00:00 GMT"),
+                            ("content-length", "0"),
+                        ],
+                    )
+                        .into_response(),
+                )
+            }
+        });
+        let (storage, _) = storage_serving("account", app).await;
+
+        let read = storage.read(FILE).await.unwrap();
+
+        assert_eq!(read.bytes, Bytes::new());
+        assert_eq!(read.info.size(), Some(0));
+        assert_eq!(read.info.e_tag(), Some("\"0x1\""));
+        assert_eq!(*requests.lock().unwrap(), vec![(GET, None), (HEAD, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_first_window_without_its_span_is_read_after_a_head() {
+        use axum::{http::StatusCode, response::IntoResponse as _};
+
+        // A first response without `Content-Range`, or with a span other than
+        // the requested window, does not size the file `hello`.
+        for content_range in [None, Some("bytes 1-4/5")] {
+            let requests = Requests::default();
+            let app = axum::Router::new().fallback({
+                let requests = requests.clone();
+                move |method: axum::http::Method, headers: axum::http::HeaderMap| {
+                    let if_match = headers
+                        .get("if-match")
+                        .map(|value| value.to_str().unwrap().to_string());
+                    let mut requests = requests.lock().unwrap();
+                    requests.push((method.clone(), if_match));
+                    let version = [
+                        ("etag", "\"0x1\""),
+                        ("last-modified", "Thu, 05 Nov 2026 10:00:00 GMT"),
+                    ];
+                    let response = match (method == HEAD, requests.len(), content_range) {
+                        (true, _, _) => (
+                            version,
+                            [("content-length", "5")],
+                            axum::body::Body::empty(),
+                        )
+                            .into_response(),
+                        (false, 1, None) => (version, "hello").into_response(),
+                        (false, 1, Some(span)) => (
+                            StatusCode::PARTIAL_CONTENT,
+                            version,
+                            [("content-range", span)],
+                            "ello",
+                        )
+                            .into_response(),
+                        (false, _, _) => (
+                            StatusCode::PARTIAL_CONTENT,
+                            version,
+                            [("content-range", "bytes 0-4/5")],
+                            "hello",
+                        )
+                            .into_response(),
+                    };
+                    std::future::ready(response)
+                }
+            });
+            let (storage, _) = storage_serving("account", app).await;
+
+            let read = storage.read(FILE).await.unwrap();
+
+            assert_eq!(
+                read.bytes,
+                Bytes::from_static(b"hello"),
+                "{content_range:?}"
+            );
+            assert_eq!(
+                *requests.lock().unwrap(),
+                vec![
+                    (GET, None),
+                    (HEAD, None),
+                    (GET, Some("\"0x1\"".to_string()))
+                ],
+                "{content_range:?}"
+            );
+        }
     }
 
     /// Asserts that a chunked read without an `ETag` failed because the file changed between
@@ -1530,10 +1762,6 @@ mod tests {
             .read_range_of(FILE, &info_with_e_tag(None), LARGE_RANGE)
             .await
             .unwrap_err();
-        assert_changed_between_the_chunks(error, &requests);
-
-        let (storage, requests) = file_storage("account", changed_after).await;
-        let error = storage.read(FILE).await.unwrap_err();
         assert_changed_between_the_chunks(error, &requests);
     }
 
@@ -1773,5 +2001,317 @@ mod tests {
             *requests.lock().unwrap(),
             vec![(DELETE, Some(CREATED_E_TAG.to_string()))]
         );
+    }
+
+    /// The URI of each request an endpoint received.
+    type RequestUris = Arc<std::sync::Mutex<Vec<axum::http::Uri>>>;
+
+    /// Storage of account `account` whose endpoint answers every request with `status` and
+    /// records its URI.
+    async fn uri_recording_storage(status: axum::http::StatusCode) -> (AdlsStorage, RequestUris) {
+        let uris = RequestUris::default();
+        let app = axum::Router::new().fallback({
+            let uris = uris.clone();
+            move |uri: axum::http::Uri| {
+                uris.lock().unwrap().push(uri);
+                std::future::ready(status)
+            }
+        });
+        (storage_serving("account", app).await.0, uris)
+    }
+
+    /// The path of each recorded request, decoded once, as the service decodes it.
+    fn decoded_request_paths(uris: &RequestUris) -> Vec<String> {
+        uris.lock()
+            .unwrap()
+            .iter()
+            .map(|uri| {
+                percent_encoding::percent_decode_str(uri.path())
+                    .decode_utf8()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// A path whose last segment ends with a space names another folder than the path
+    /// without the space. A recursive delete of one must not reach the other.
+    #[tokio::test]
+    async fn remove_all_deletes_the_path_with_its_trailing_spaces() {
+        for (path, decoded_request_path) in [
+            ("p/victim ", "/filesystem/p/victim "),
+            ("p/victim  /", "/filesystem/p/victim  "),
+            ("p/a b", "/filesystem/p/a b"),
+        ] {
+            let (storage, uris) = uri_recording_storage(axum::http::StatusCode::OK).await;
+
+            storage
+                .remove_all(&format!(
+                    "abfss://filesystem@account.dfs.core.windows.net/{path}"
+                ))
+                .await
+                .unwrap();
+
+            assert_eq!(
+                decoded_request_paths(&uris),
+                vec![decoded_request_path],
+                "{path:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remove_empty_directory_asks_for_the_path_with_its_trailing_space() {
+        let (storage, uris) = uri_recording_storage(axum::http::StatusCode::OK).await;
+
+        let outcome = storage
+            .remove_empty_directory("abfss://filesystem@account.dfs.core.windows.net/p/victim ")
+            .await
+            .unwrap();
+
+        // The endpoint does not answer as a directory, so only the `HEAD` is sent.
+        assert_eq!(outcome, RemoveEmptyDirectoryOutcome::NotFound);
+        assert_eq!(decoded_request_paths(&uris), vec!["/filesystem/p/victim "]);
+    }
+
+    /// A listing names its directory in a query parameter, which the SDK encodes itself.
+    #[tokio::test]
+    async fn list_asks_for_the_directory_it_was_given() {
+        let (storage, uris) = uri_recording_storage(axum::http::StatusCode::NOT_FOUND).await;
+
+        let pages: Vec<_> = storage
+            .list(
+                "abfss://filesystem@account.dfs.core.windows.net/p/x y%41",
+                None,
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await;
+
+        assert!(pages.iter().all(Result::is_ok), "{pages:?}");
+        let directories: Vec<_> = uris
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|uri| {
+                url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
+                    .find(|(name, _)| name == "directory")
+                    .map(|(_, value)| value.into_owned())
+            })
+            .collect();
+        assert_eq!(directories, vec![Some("p/x y%41/".to_string())]);
+    }
+
+    /// Tests against the ADLS account configured via `LAKEKEEPER_TEST__AZURE_*`.
+    mod azure_integration_tests {
+        use super::*;
+        use crate::{adls::AzureClientCredentialsAuth, error::read_error_kind};
+
+        /// Storage of the test account and a fresh folder in its test filesystem.
+        async fn storage_and_folder() -> (AdlsStorage, String) {
+            let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} not set"));
+            let account = var("LAKEKEEPER_TEST__AZURE_STORAGE_ACCOUNT_NAME");
+            let filesystem = var("LAKEKEEPER_TEST__AZURE_STORAGE_FILESYSTEM");
+            let storage = AzureSettings {
+                authority_host: None,
+                cloud_location: CloudLocation::Public {
+                    account: account.clone(),
+                },
+            }
+            .get_storage_client(&AzureAuth::ClientCredentials(AzureClientCredentialsAuth {
+                client_id: var("LAKEKEEPER_TEST__AZURE_CLIENT_ID"),
+                client_secret: var("LAKEKEEPER_TEST__AZURE_CLIENT_SECRET"),
+                tenant_id: var("LAKEKEEPER_TEST__AZURE_TENANT_ID"),
+            }))
+            .await
+            .unwrap();
+            let folder = format!(
+                "abfss://{filesystem}@{account}.dfs.core.windows.net/lakekeeper-io-unit-tests/{}",
+                uuid::Uuid::new_v4()
+            );
+            (storage, folder)
+        }
+
+        /// A file whose name ends with spaces is checked, written and read under that name,
+        /// not under the name without them.
+        #[tokio::test]
+        async fn a_file_name_keeps_its_trailing_spaces() {
+            let (storage, folder) = storage_and_folder().await;
+            let plain = format!("{folder}/file");
+            storage
+                .write(&plain, Bytes::from_static(b"no space"))
+                .await
+                .unwrap();
+            let mut observed = Vec::new();
+            for spaces in [" ", "  "] {
+                let path = format!("{plain}{spaces}");
+                let existed = storage.exists(&path).await.unwrap();
+                storage
+                    .write(&path, Bytes::from(format!("{} spaces", spaces.len())))
+                    .await
+                    .unwrap();
+                observed.push((existed, storage.read_single(&path).await.unwrap()));
+            }
+            let plain_content = storage.read_single(&plain).await.unwrap();
+            // Removed before the checks, so a failed check leaves no file behind.
+            let cleanup = storage.remove_all(&folder).await;
+
+            assert_eq!(
+                observed,
+                vec![
+                    (false, Bytes::from_static(b"1 spaces")),
+                    (false, Bytes::from_static(b"2 spaces")),
+                ]
+            );
+            assert_eq!(plain_content, Bytes::from_static(b"no space"));
+            cleanup.unwrap();
+        }
+
+        /// Deleting a file whose name ends with a space deletes that file, and keeps the file
+        /// of the same name without it.
+        #[tokio::test]
+        async fn delete_of_a_file_with_a_trailing_space_keeps_the_file_without_it() {
+            let (storage, folder) = storage_and_folder().await;
+            let plain = format!("{folder}/file");
+            let spaced = format!("{plain} ");
+            for path in [&plain, &spaced] {
+                storage
+                    .write(path, Bytes::from_static(b"content"))
+                    .await
+                    .unwrap();
+            }
+
+            let deleted = storage.delete(&spaced).await;
+            let remaining = (
+                storage.exists(&plain).await.unwrap(),
+                storage.exists(&spaced).await.unwrap(),
+            );
+            let cleanup = storage.remove_all(&folder).await;
+
+            deleted.unwrap();
+            assert_eq!(remaining, (true, false));
+            cleanup.unwrap();
+        }
+
+        /// `remove_all` of a directory whose name ends with spaces removes that directory,
+        /// and keeps the directory of the same name without them.
+        #[tokio::test]
+        async fn remove_all_of_a_directory_with_trailing_spaces_keeps_the_one_without_them() {
+            let (storage, folder) = storage_and_folder().await;
+            let victim = format!("{folder}/victim/data/file");
+            storage
+                .write(&victim, Bytes::from_static(b"victim"))
+                .await
+                .unwrap();
+            let mut observed = Vec::new();
+            for spaces in [" ", "  "] {
+                let directory = format!("{folder}/victim{spaces}");
+                let inside = format!("{directory}/data/file");
+                storage
+                    .write(&inside, Bytes::from_static(b"inside"))
+                    .await
+                    .unwrap();
+                let removed = storage
+                    .remove_all(&directory)
+                    .await
+                    .map_err(|e| e.to_string());
+                observed.push((
+                    spaces.len(),
+                    removed,
+                    storage.exists(&victim).await.unwrap(),
+                    storage.exists(&inside).await.unwrap(),
+                ));
+            }
+            let cleanup = storage.remove_all(&folder).await;
+
+            assert_eq!(
+                observed,
+                vec![(1, Ok(()), true, false), (2, Ok(()), true, false)]
+            );
+            cleanup.unwrap();
+        }
+
+        /// A listing finds the files of a directory whose name holds a `%` escape: the
+        /// directory goes into the query as written.
+        #[tokio::test]
+        async fn list_finds_the_files_of_a_directory_with_an_escape_in_its_name() {
+            let (storage, folder) = storage_and_folder().await;
+            let file = format!("{folder}/a%41/file");
+            storage
+                .write(&file, Bytes::from_static(b"content"))
+                .await
+                .unwrap();
+
+            let listed = match storage.list(&format!("{folder}/a%41"), None).await {
+                Ok(pages) => pages
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map(|pages| {
+                        pages
+                            .into_iter()
+                            .flatten()
+                            .map(|info| info.location().to_string())
+                            .collect::<Vec<_>>()
+                    })
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let cleanup = storage.remove_all(&folder).await;
+
+            assert_eq!(listed, Ok(vec![file]));
+            cleanup.unwrap();
+        }
+
+        /// The chunks after the first window are pinned to the window's `ETag`,
+        /// so a chunk of a file overwritten since then must fail and not
+        /// return the new bytes.
+        #[tokio::test]
+        async fn a_chunk_pinned_to_an_overwritten_etag_fails() {
+            let (storage, folder) = storage_and_folder().await;
+            let path = format!("{folder}/file");
+            let location = AdlsLocation::try_from_str(&path, true).unwrap();
+            let client = storage.get_file_client(&location).unwrap();
+
+            storage
+                .write(&path, Bytes::from_static(b"version one"))
+                .await
+                .unwrap();
+            let first_e_tag = storage
+                .read(&path)
+                .await
+                .unwrap()
+                .info
+                .e_tag()
+                .unwrap()
+                .to_string();
+            storage
+                .write(&path, Bytes::from_static(b"version two"))
+                .await
+                .unwrap();
+
+            let stale = chunk_fetcher(&client, &location, 0, first_e_tag)(8, 10, 0).await;
+            let current_e_tag = storage
+                .read(&path)
+                .await
+                .unwrap()
+                .info
+                .e_tag()
+                .unwrap()
+                .to_string();
+            let current = chunk_fetcher(&client, &location, 0, current_e_tag)(8, 10, 0).await;
+            // Deleted before the checks, so a failed check leaves no file behind.
+            storage.delete(&path).await.unwrap();
+
+            let error = stale.unwrap_err();
+            assert_eq!(
+                read_error_kind(&error),
+                Some(ErrorKind::ConditionNotMatch),
+                "{error:?}"
+            );
+            // The same chunk pinned to the current `ETag` reads the new bytes.
+            let (index, chunk) = current.unwrap();
+            assert_eq!((index, &chunk[..]), (0, &b"two"[..]));
+        }
     }
 }
