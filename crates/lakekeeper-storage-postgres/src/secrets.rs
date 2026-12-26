@@ -49,8 +49,8 @@ struct EncryptedSecretRow {
     secret: Vec<u8>,
 }
 
-struct SecretRow {
-    secret: Option<String>,
+struct StoredSecretRow {
+    secret: Vec<u8>,
     created_at: chrono::DateTime<chrono::Utc>,
     updated_at: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -69,23 +69,26 @@ async fn decrypt_secret(
     .await
 }
 
-async fn fetch_secret_row(
+// pgcrypto reports a wrong key and corrupt ciphertext as this SQLSTATE and message.
+fn is_pgcrypto_decryption_error(error: &sqlx::Error) -> bool {
+    error.as_database_error().is_some_and(|db_error| {
+        db_error.code().as_deref() == Some("39000")
+            && db_error.message() == "Wrong key or corrupt data"
+    })
+}
+
+async fn fetch_stored_secret_row(
     pool: &PgPool,
     secret_id: SecretId,
-    encryption_key: &str,
-) -> Result<Option<SecretRow>, sqlx::Error> {
+) -> Result<Option<StoredSecretRow>, sqlx::Error> {
     sqlx::query_as!(
-        SecretRow,
+        StoredSecretRow,
         r#"
-            SELECT 
-                pgp_sym_decrypt(secret, $2, 'cipher-algo=aes256') as secret,
-                created_at,
-                updated_at
+            SELECT secret, created_at, updated_at
             FROM secret
             WHERE secret_id = $1
             "#,
-        secret_id.as_uuid(),
-        encryption_key
+        secret_id.as_uuid()
     )
     .fetch_optional(pool)
     .await
@@ -154,7 +157,12 @@ impl SecretsState {
     /// the previous key equals the current key.
     ///
     /// The write pool needs at least 2 connections because the advisory lock
-    /// guard holds one connection for the whole pass.
+    /// guard holds one connection for the whole pass. The pass takes a Postgres
+    /// session advisory lock and releases it by closing that connection, so the
+    /// write connection must be direct or session-pooled during rotation, not
+    /// transaction- or statement-pooled (for example PgBouncer in transaction
+    /// mode), where closing the client connection leaves the server session
+    /// and its lock open.
     ///
     /// # Errors
     /// Database errors other than a failed decryption abort the pass.
@@ -191,10 +199,10 @@ impl SecretsState {
                 .await
             {
                 Ok(_) => continue,
-                Err(error) if error.as_database_error().is_some() => {
+                Err(error) if is_pgcrypto_decryption_error(&error) => {
                     match decrypt_secret(&self.write_pool(), &row.secret, previous_key).await {
                         Ok(plaintext) => plaintext,
-                        Err(error) if error.as_database_error().is_some() => {
+                        Err(error) if is_pgcrypto_decryption_error(&error) => {
                             report.unreadable += 1;
                             tracing::warn!(
                                 secret_id = %row.secret_id,
@@ -254,30 +262,43 @@ impl SecretStore for SecretsState {
         &self,
         secret_id: SecretId,
     ) -> Result<Option<Secret<S>>> {
-        let mut result =
-            fetch_secret_row(&self.read_write.read_pool, secret_id, &self.current_key).await;
-        if matches!(result, Err(sqlx::Error::Database(_)))
-            && let Some(previous_key) = self.previous_key.as_deref()
-        {
-            result = fetch_secret_row(&self.read_write.read_pool, secret_id, previous_key).await;
-        }
-        let secret = result.map_err(|e| secret_fetch_error(secret_id, e))?;
-
+        let secret = fetch_stored_secret_row(&self.read_write.read_pool, secret_id)
+            .await
+            .map_err(|e| secret_fetch_error(secret_id, e))?;
         let Some(secret) = secret else {
             return Ok(None);
         };
+        let plaintext = match decrypt_secret(
+            &self.read_write.read_pool,
+            &secret.secret,
+            &self.current_key,
+        )
+        .await
+        {
+            Ok(plaintext) => plaintext,
+            Err(error) if is_pgcrypto_decryption_error(&error) => {
+                let Some(previous_key) = self.previous_key.as_deref() else {
+                    return Err(secret_fetch_error(secret_id, error).into());
+                };
+                match decrypt_secret(&self.read_write.read_pool, &secret.secret, previous_key).await
+                {
+                    Ok(plaintext) => plaintext,
+                    Err(error) => return Err(secret_fetch_error(secret_id, error).into()),
+                }
+            }
+            Err(error) => return Err(secret_fetch_error(secret_id, error).into()),
+        };
 
-        let inner =
-            serde_json::from_str(&secret.secret.unwrap_or("{}".to_string())).map_err(|e| {
-                tracing::error!("Error parsing secret id {}: {}", secret_id, e);
-                ErrorModel::builder()
-                    .code(StatusCode::INTERNAL_SERVER_ERROR.into())
-                    .message("Error parsing secret".to_string())
-                    .r#type("SecretParseError".to_string())
-                    // We do not add the error here as it might contain sensitive information
-                    .stack(vec![format!("Secret ID: {}", secret_id)])
-                    .build()
-            })?;
+        let inner = serde_json::from_str(&plaintext).map_err(|e| {
+            tracing::error!("Error parsing secret id {}: {}", secret_id, e);
+            ErrorModel::builder()
+                .code(StatusCode::INTERNAL_SERVER_ERROR.into())
+                .message("Error parsing secret".to_string())
+                .r#type("SecretParseError".to_string())
+                // We do not add the error here as it might contain sensitive information
+                .stack(vec![format!("Secret ID: {}", secret_id)])
+                .build()
+        })?;
 
         Ok(Some(Secret {
             secret_id,
@@ -921,6 +942,269 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(read.secret, test_credential());
+    }
+
+    const FAKE_DECRYPT_CANCEL_NEW_KEY: &str = r#"
+        CREATE OR REPLACE FUNCTION pgp_sym_decrypt(data bytea, key text, options text)
+        RETURNS text LANGUAGE plpgsql AS $$
+        BEGIN
+            IF key = 'new-key' THEN
+                RAISE EXCEPTION
+                    USING ERRCODE = '57014',
+                          MESSAGE = 'canceling statement due to statement timeout';
+            END IF;
+            RETURN pgp_sym_decrypt_real(data, key, options);
+        END
+        $$"#;
+
+    const FAKE_DECRYPT_BLOCK_THEN_WRONG_KEY: &str = r#"
+        CREATE OR REPLACE FUNCTION pgp_sym_decrypt(data bytea, key text, options text)
+        RETURNS text LANGUAGE plpgsql AS $$
+        BEGIN
+            IF key = 'new-key' THEN
+                PERFORM pg_advisory_lock(424202, 1);
+                PERFORM pg_advisory_lock(424201, 1);
+                PERFORM pg_advisory_unlock(424202, 1);
+                PERFORM pg_advisory_unlock(424201, 1);
+                RAISE EXCEPTION
+                    USING ERRCODE = '39000',
+                          MESSAGE = 'Wrong key or corrupt data';
+            END IF;
+            RETURN pgp_sym_decrypt_real(data, key, options);
+        END
+        $$"#;
+
+    async fn install_fake_sym_decrypt(pool: &sqlx::PgPool, definition: &str) {
+        sqlx::query(
+            "ALTER FUNCTION pgp_sym_decrypt(bytea, text, text) RENAME TO pgp_sym_decrypt_real",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(definition.to_string()))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn restore_sym_decrypt(pool: &sqlx::PgPool) {
+        sqlx::query("DROP FUNCTION pgp_sym_decrypt(bytea, text, text)")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "ALTER FUNCTION pgp_sym_decrypt_real(bytea, text, text) RENAME TO pgp_sym_decrypt",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_reencrypt_propagates_current_key_query_canceled(pool: sqlx::PgPool) {
+        let old_state = secrets_state(&pool, "old-key", None);
+        let new_state = secrets_state(&pool, "new-key", Some("old-key"));
+        let secret_id = old_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let before = ciphertext(&pool, secret_id).await;
+        install_fake_sym_decrypt(&pool, FAKE_DECRYPT_CANCEL_NEW_KEY).await;
+
+        let error = new_state
+            .reencrypt_secrets_with_previous_key()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("failed to decrypt secret {secret_id} with the current key")
+        );
+        let sqlx_error = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
+            .expect("re-encryption error keeps the sqlx error in its chain");
+        assert_eq!(
+            sqlx_error
+                .as_database_error()
+                .expect("sqlx error is a database error")
+                .code()
+                .as_deref(),
+            Some("57014")
+        );
+        assert_eq!(ciphertext(&pool, secret_id).await, before);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_read_propagates_current_key_query_canceled(pool: sqlx::PgPool) {
+        let old_state = secrets_state(&pool, "old-key", None);
+        let secret_id = old_state
+            .create_secret_impl(test_credential())
+            .await
+            .unwrap();
+        let reader = secrets_state(&pool, "new-key", Some("old-key"));
+        install_fake_sym_decrypt(&pool, FAKE_DECRYPT_CANCEL_NEW_KEY).await;
+
+        let error = reader
+            .get_secret_by_id_impl::<StorageCredential>(secret_id)
+            .await
+            .unwrap_err()
+            .error;
+        assert_eq!(error.r#type, "SecretFetchError");
+        assert_eq!(error.message, "Error fetching secret");
+        assert_eq!(error.code, 500);
+    }
+
+    #[lakekeeper_storage_postgres::db_test]
+    async fn test_read_fallback_uses_same_ciphertext_snapshot(pool: sqlx::PgPool) {
+        let credential = test_credential();
+        let old_state = secrets_state(&pool, "old-key", None);
+        let secret_id = old_state
+            .create_secret_impl(credential.clone())
+            .await
+            .unwrap();
+        let before = ciphertext(&pool, secret_id).await;
+        install_fake_sym_decrypt(&pool, FAKE_DECRYPT_BLOCK_THEN_WRONG_KEY).await;
+        let reader = secrets_state(&pool, "new-key", Some("old-key"));
+
+        let mut updater = pool.acquire().await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock($1, $2)")
+            .bind(424_201i32)
+            .bind(1i32)
+            .execute(&mut *updater)
+            .await
+            .unwrap();
+        let update_ciphertext = async {
+            loop {
+                let decrypt_started: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM pg_locks
+                        WHERE locktype = 'advisory'
+                          AND classid = $1 AND objid = $2 AND granted
+                    )",
+                )
+                .bind(424_202i32)
+                .bind(1i32)
+                .fetch_one(&mut *updater)
+                .await
+                .unwrap();
+                if decrypt_started {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            sqlx::query(
+                "UPDATE secret
+                 SET secret = pgp_sym_encrypt(
+                     pgp_sym_decrypt_real(secret, $1, 'cipher-algo=aes256'),
+                     $2,
+                     'cipher-algo=aes256'
+                 )
+                 WHERE secret_id = $3",
+            )
+            .bind("old-key")
+            .bind("new-key")
+            .bind(secret_id.as_uuid())
+            .execute(&mut *updater)
+            .await
+            .unwrap();
+            sqlx::query("SELECT pg_advisory_unlock($1, $2)")
+                .bind(424_201i32)
+                .bind(1i32)
+                .execute(&mut *updater)
+                .await
+                .unwrap();
+        };
+        let read_secret = reader.get_secret_by_id_impl::<StorageCredential>(secret_id);
+        let (read, ()) = tokio::join!(read_secret, update_ciphertext);
+        let read = read
+            .unwrap()
+            .expect("secret stays readable when its ciphertext changes between key attempts");
+        assert_eq!(read.secret_id, secret_id);
+        assert_eq!(read.secret, credential);
+        let after = ciphertext(&pool, secret_id).await;
+        assert_ne!(after, before);
+
+        restore_sym_decrypt(&pool).await;
+        let new_only = secrets_state(&pool, "new-key", None);
+        let read_after = new_only
+            .get_secret_by_id_impl::<StorageCredential>(secret_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_after.secret, credential);
+    }
+
+    #[derive(Debug)]
+    struct FakeDatabaseError {
+        code: Option<&'static str>,
+        message: &'static str,
+    }
+
+    impl std::fmt::Display for FakeDatabaseError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.message)
+        }
+    }
+
+    impl std::error::Error for FakeDatabaseError {}
+
+    impl sqlx::error::DatabaseError for FakeDatabaseError {
+        fn message(&self) -> &str {
+            self.message
+        }
+
+        fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+            self.code.map(std::borrow::Cow::Borrowed)
+        }
+
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::Other
+        }
+    }
+
+    fn fake_database_error(code: Option<&'static str>, message: &'static str) -> sqlx::Error {
+        sqlx::Error::Database(Box::new(FakeDatabaseError { code, message }))
+    }
+
+    #[test]
+    fn test_pgcrypto_wrong_key_or_corrupt_data_is_decryption_error() {
+        assert!(is_pgcrypto_decryption_error(&fake_database_error(
+            Some("39000"),
+            "Wrong key or corrupt data"
+        )));
+    }
+
+    #[test]
+    fn test_query_canceled_database_error_is_not_decryption_error() {
+        assert!(!is_pgcrypto_decryption_error(&fake_database_error(
+            Some("57014"),
+            "canceling statement due to statement timeout"
+        )));
+    }
+
+    #[test]
+    fn test_other_pgcrypto_error_is_not_decryption_error() {
+        assert!(!is_pgcrypto_decryption_error(&fake_database_error(
+            Some("39000"),
+            "Unsupported cipher algorithm"
+        )));
+    }
+
+    #[test]
+    fn test_non_database_error_is_not_decryption_error() {
+        assert!(!is_pgcrypto_decryption_error(&sqlx::Error::RowNotFound));
     }
 
     #[tokio::test]
