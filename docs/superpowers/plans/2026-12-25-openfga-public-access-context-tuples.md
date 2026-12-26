@@ -424,7 +424,7 @@ In `docs/docs/authorization-openfga.md`, delete the bullet "**Applying below the
 
 Run the same commands as Step 2, plus the existing related tests:
 `cargo nextest run -p lakekeeper-authz-openfga --all-features --ignore-default-filter -E "test(openfga_integration_tests)"`
-Expected: PASS. Also `grep -rn "GrantRoleWithAssumedRole\|NotSupportedWithAssumedRole\|assumed_role_restriction\|is_refused_for_role" crates docs docs/site` returns only historical release notes, if any.
+Expected: PASS. Also `grep -rn "GrantRoleWithAssumedRole\|NotSupportedWithAssumedRole\|assumed_role_restriction\|is_refused_for_role" crates docs/docs site/docs` returns no matches (exit status 1). The names remain only in this plan and the design spec under `docs/superpowers`.
 
 - [ ] **Step 6: Commit**
 
