@@ -159,10 +159,13 @@ impl SecretsState {
     /// The write pool needs at least 2 connections because the advisory lock
     /// guard holds one connection for the whole pass. The pass takes a Postgres
     /// session advisory lock and releases it by closing that connection, so the
-    /// write connection must be direct or session-pooled during rotation, not
-    /// transaction- or statement-pooled (for example PgBouncer in transaction
-    /// mode), where closing the client connection leaves the server session
-    /// and its lock open.
+    /// write connection must be direct or go through a session pooler that
+    /// releases advisory locks when it resets a server session for reuse, such
+    /// as PgBouncer with its default `DISCARD ALL`. Do not use transaction or
+    /// statement pooling (for example PgBouncer in transaction mode), or a
+    /// session pooler with a custom reset such as `DEALLOCATE ALL` that does
+    /// not release advisory locks, because closing the client connection leaves
+    /// the server session and its lock open.
     ///
     /// # Errors
     /// Database errors other than a failed decryption abort the pass.
@@ -1074,24 +1077,31 @@ mod tests {
             .await
             .unwrap();
         let update_ciphertext = async {
-            loop {
-                let decrypt_started: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM pg_locks
-                        WHERE locktype = 'advisory'
-                          AND classid = $1 AND objid = $2 AND granted
-                    )",
-                )
-                .bind(424_202i32)
-                .bind(1i32)
-                .fetch_one(&mut *updater)
-                .await
-                .unwrap();
-                if decrypt_started {
-                    break;
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let decrypt_started: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                            SELECT 1 FROM pg_locks
+                            WHERE locktype = 'advisory'
+                              AND classid = $1 AND objid = $2 AND granted
+                        )",
+                    )
+                    .bind(424_202i32)
+                    .bind(1i32)
+                    .fetch_one(&mut *updater)
+                    .await
+                    .unwrap();
+                    if decrypt_started {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+            })
+            .await
+            .expect(
+                "reader never attempted current-key decryption within 10s; \
+                 the read likely failed before decryption",
+            );
             sqlx::query(
                 "UPDATE secret
                  SET secret = pgp_sym_encrypt(
